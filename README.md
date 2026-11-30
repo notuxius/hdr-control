@@ -1,6 +1,6 @@
 # HDR Control
 
-Current version: **1.6.1**.
+Current version: **1.6.3**.
 
 Control HDR, automate switching, and adjust SDR brightness on Windows. Formerly **HDR Context Menu**.
 
