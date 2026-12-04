@@ -22,6 +22,7 @@ VersionInfoProductVersion={#AppVersion}.0
 VersionInfoProductTextVersion={#AppVersion}
 VersionInfoDescription=HDR Control installer
 SetupIconFile={#SourceRoot}\HdrEnabled.ico
+InfoBeforeFile={#SourceRoot}\LICENSE
 OutputDir={#BuildOutput}
 OutputBaseFilename=HDR-Control-{#AppVersion}-Setup
 WizardStyle=modern

@@ -30,7 +30,7 @@ $stage = Join-Path $tempRoot ('hdr-installer-build-' + [Guid]::NewGuid().ToStrin
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     # Only runtime files enter the EXE: no local state, backups, or credentials.
-    foreach ($name in Get-HdrPackageFiles) {
+    foreach ($name in (@(Get-HdrPackageFiles) + 'LICENSE')) {
         Copy-Item -LiteralPath (Join-Path $SourceRoot $name) -Destination (Join-Path $stage $name) -ErrorAction Stop
     }
     if ($SourceCommit) { [IO.File]::WriteAllText((Join-Path $stage 'package.commit'), $SourceCommit + "`n", [Text.UTF8Encoding]::new($false)) }

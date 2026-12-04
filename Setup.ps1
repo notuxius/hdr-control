@@ -186,7 +186,7 @@ try {
     foreach ($name in $packageFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) { throw "Package file missing: $name" }
     }
-    $runtimeFiles = $packageFiles + 'package.commit'
+    $runtimeFiles = $packageFiles + @('LICENSE','package.commit')
     $snapshotFiles = $runtimeFiles + 'HDR Control.exe'
     if ($installDir.Contains("'") -or $env:SystemRoot.Contains("'")) { throw 'Installation paths cannot contain apostrophes.' }
     if ((Test-Path -LiteralPath $importFile) -and -not [IO.File]::ReadAllText($importFile).StartsWith('// HDR Context Menu - managed by Setup.ps1')) {

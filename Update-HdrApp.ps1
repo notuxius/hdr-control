@@ -33,7 +33,7 @@ function Expand-HdrUpdate([string]$Archive, [string]$Destination, [string]$Expec
             $total += $entry.Length
             if ($total -gt 100MB) { throw 'The update archive is too large.' }
             $relative = $name.Substring($root.Length)
-            if ($relative -in $required) {
+            if ($relative -in $required -or $relative -ceq 'LICENSE') {
                 if ($found.ContainsKey($relative)) { throw 'The update archive contains a duplicate file.' }
                 $found[$relative] = $entry
             }
@@ -44,7 +44,8 @@ function Expand-HdrUpdate([string]$Archive, [string]$Destination, [string]$Expec
         if ($packageVersion -cne $ExpectedVersion) { throw 'The downloaded version does not match the offered update.' }
         if (Test-Path -LiteralPath $Destination) { throw 'Update staging directory already exists.' }
         New-Item -ItemType Directory -Path $Destination -ErrorAction Stop | Out-Null
-        foreach ($name in $required) {
+        $packageFiles = $required + @('LICENSE' | Where-Object { $found.ContainsKey($_) })
+        foreach ($name in $packageFiles) {
             [IO.Compression.ZipFileExtensions]::ExtractToFile($found[$name],(Join-Path $Destination $name))
         }
         foreach ($name in @('Setup.ps1','HdrSdrMenu.ps1','HdrTray.ps1','HdrProfiles.ps1','HdrStartup.ps1','Update-HdrApp.ps1')) {
@@ -100,7 +101,7 @@ function Start-HdrInstaller([string]$Source) {
 
 function Install-HdrUpdate([string]$Source, [string]$Installed, [string]$Backup, [string]$ExpectedVersion) {
     New-Item -ItemType Directory -Path $Backup -ErrorAction Stop | Out-Null
-    foreach ($name in (@(Get-HdrPackageFiles) + @('package.commit'))) {
+    foreach ($name in (@(Get-HdrPackageFiles) + @('LICENSE','package.commit'))) {
         $file = Join-Path $Installed $name
         if (Test-Path -LiteralPath $file -PathType Leaf) { Copy-Item -LiteralPath $file -Destination (Join-Path $Backup $name) -ErrorAction Stop }
     }
