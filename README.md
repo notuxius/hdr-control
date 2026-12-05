@@ -169,9 +169,9 @@ The public source contains no machine-specific user paths, credentials, or displ
 
 `VERSION` is the installed and displayed MAJOR.MINOR.PATCH version. Increment the patch for fixes, the minor for backward-compatible features, and the major for incompatible changes. Update checks compare version numbers numerically, never commit IDs, and never offer equal or older versions. Preview releases are excluded.
 
-To publish an update, commit the new `VERSION` and changes, push an annotated `vMAJOR.MINOR.PATCH` tag, and publish a non-draft, non-prerelease GitHub release for that tag. The tag must match `VERSION`; do not move published tags. The updater downloads the repository archive for that exact tag and checks its version and required files before installation. Repository commits without a published release are not offered as app updates.
+To publish an update, commit the new `VERSION` and changes, then push an annotated `vMAJOR.MINOR.PATCH` tag matching `VERSION`. GitHub Actions tests the tagged source and publishes an immutable release. The updater checks the release status, archive size and SHA-256 digest before it extracts the scripts.
 
-Publishing a release runs the Windows installer workflow, which attaches a versioned EXE and SHA-256 checksum to that release. The EXE bundles the runtime files and runs the same `Setup.ps1` used by ZIP installations; it preserves the startup preference and adds the Start menu shortcut. The existing uninstall command remains available in the source ZIP. In-app updates continue to use the validated source archive.
+To publish an update, commit the new `VERSION` and changes, then push an annotated `vMAJOR.MINOR.PATCH` tag matching `VERSION`. GitHub Actions tests the tagged source and publishes an immutable release. The updater checks the release status, archive size and SHA-256 digest before it extracts the scripts.
 
 To build an installer locally, install Inno Setup 6 and run `powershell.exe -NoProfile -File installer\Build-Installer.ps1 -SourceCommit (git rev-parse HEAD)`. Outputs are written to `dist`. Use `-SourceRoot` to build an installer for an older extracted release without changing its source. Silent installation supports `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`; add `/NoRestartShell=1` when Explorer must remain running.
 

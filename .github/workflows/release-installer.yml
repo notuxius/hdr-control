@@ -1,40 +1,49 @@
-name: Attach Windows installer
+name: Verify and release HDR Control
 on:
-  release:
-    types: [published]
+  push:
+    tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing release tag to attach an installer to
+        description: Existing stable tag to publish
         required: true
         type: string
 permissions:
-  contents: write
+  contents: read
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
 jobs:
+  tests:
+    uses: ./.github/workflows/windows-tests.yml
+    with:
+      ref: refs/tags/${{ inputs.release_tag || github.ref_name }}
   installer:
+    needs: tests
     runs-on: windows-latest
-    env:
-      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: main
-          path: builder
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           path: source
+          persist-credentials: false
       - name: Validate release version and build
         shell: powershell
         run: |
           $version = (Get-Content source/VERSION -Raw).Trim()
-          if ($env:RELEASE_TAG -cne ('v' + $version)) { throw 'Release tag does not match VERSION.' }
-          ./builder/installer/Build-Installer.ps1 -SourceRoot source -OutputDirectory dist -SourceCommit (git -C source rev-parse HEAD)
-      - name: Attach installer and checksum
+          if ($env:RELEASE_TAG -cne ('v' + $version) -or $version -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Release tag does not match VERSION.' }
+          ./source/installer/Build-Installer.ps1 -SourceRoot source -OutputDirectory dist -SourceCommit (git -C source rev-parse HEAD)
+          . ./source/Update-HdrApp.ps1 -FunctionsOnly
+          $archive = "dist/HDR-Control-$env:RELEASE_TAG-update.zip"
+          $files = @(Get-HdrPackageFiles) + 'LICENSE'
+          git -C source archive --format=zip --prefix="hdr-control-$env:RELEASE_TAG/" --output="../$archive" HEAD -- @files
+          if ($LASTEXITCODE -ne 0) { throw 'Could not package the update archive.' }
+      - name: Publish installer, checksum, and verified update archive
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $assets = @(Get-ChildItem dist -File | ForEach-Object FullName)
-          gh release upload $env:RELEASE_TAG @assets --repo $env:GITHUB_REPOSITORY
-          if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed.' }
+          gh release create $env:RELEASE_TAG @assets --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --title "HDR Control $env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed.' }

@@ -27,6 +27,27 @@ try {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,(Join-Path $package $name),('hdr-control-1.1.0/'+$name))
         }
     } finally { $zip.Dispose() }
+    $asset = [pscustomobject]@{
+        name = 'HDR-Control-v1.1.0-update.zip'; state = 'uploaded'
+        size = (Get-Item -LiteralPath $good).Length
+        digest = 'sha256:' + (Get-FileHash -LiteralPath $good).Hash.ToLowerInvariant()
+    }
+    $metadata = [pscustomobject]@{ tag_name = 'v1.1.0'; immutable = $true; assets = @($asset) }
+    function Invoke-RestMethod { param($Uri, $TimeoutSec, [switch]$UseBasicParsing) $metadata }
+    function Invoke-WebRequest {
+        param($Uri, $OutFile, $TimeoutSec, [switch]$UseBasicParsing)
+        Assert ($Uri -ceq 'https://github.com/notuxius/hdr-control/releases/download/v1.1.0/HDR-Control-v1.1.0-update.zip') 'Update used an unexpected download URL'
+        Copy-Item -LiteralPath $good -Destination $OutFile
+    }
+    $download = Join-Path $root 'download.zip'
+    Receive-HdrUpdate '1.1.0' $download
+    $metadata.immutable = $false
+    Reject { Receive-HdrUpdate '1.1.0' (Join-Path $root 'mutable.zip') } 'Accepted a mutable release'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $root 'mutable.zip'))) 'Downloaded an archive from a mutable release'
+    $metadata.immutable = $true
+    $asset.digest = 'sha256:' + ('a' * 64)
+    Reject { Receive-HdrUpdate '1.1.0' $download } 'Accepted an archive with the wrong digest'
+
     $staged = Join-Path $root 'Staged'
     Expand-HdrUpdate $good $staged '1.1.0'
     Assert ((Get-FileHash (Join-Path $staged 'Setup.ps1')).Hash -eq (Get-FileHash (Join-Path $repo 'Setup.ps1')).Hash) 'Staged package content differs'

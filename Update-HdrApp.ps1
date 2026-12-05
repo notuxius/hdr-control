@@ -59,8 +59,24 @@ function Expand-HdrUpdate([string]$Archive, [string]$Destination, [string]$Expec
 function Receive-HdrUpdate([string]$ReleaseVersion, [string]$Archive) {
     [void](ConvertTo-HdrVersion $ReleaseVersion)
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $url = 'https://codeload.github.com/notuxius/hdr-control/zip/refs/tags/v' + $ReleaseVersion
+    $tag = 'v' + $ReleaseVersion
+    $release = Invoke-RestMethod -UseBasicParsing -Uri ('https://api.github.com/repos/notuxius/hdr-control/releases/tags/' + $tag) -TimeoutSec 20 -ErrorAction Stop
+    if ($release.tag_name -cne $tag -or $release.draft -or $release.prerelease -or
+        $release.immutable -isnot [bool] -or -not $release.immutable) {
+        throw 'The update must come from an immutable stable GitHub release.'
+    }
+    $name = 'HDR-Control-' + $tag + '-update.zip'
+    $assets = @($release.assets | Where-Object { $_.name -ceq $name -and $_.state -ceq 'uploaded' })
+    if ($assets.Count -ne 1 -or $assets[0].size -le 0 -or $assets[0].size -gt 100MB -or
+        $assets[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+        throw 'The release is missing a verified update archive.'
+    }
+    $url = 'https://github.com/notuxius/hdr-control/releases/download/' + $tag + '/' + $name
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $Archive -TimeoutSec 120 -ErrorAction Stop
+    if ((Get-Item -LiteralPath $Archive).Length -ne $assets[0].size -or
+        (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ine $assets[0].digest.Substring(7)) {
+        throw 'The downloaded update failed SHA-256 verification.'
+    }
 }
 
 function Restore-HdrCommunityBundle([string]$Source) {
