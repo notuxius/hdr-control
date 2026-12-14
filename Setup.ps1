@@ -5,6 +5,7 @@ param(
     [string]$NilesoftPath = (Join-Path $env:SystemRoot 'nilesoft'),
     [switch]$NoRestart,
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$UpdateVersion,
+    [switch]$RequireUpgrade,
     [switch]$FunctionsOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -391,6 +392,7 @@ $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $arguments = '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -Action {1} -NilesoftPath "{2}"' -f $PSCommandPath,$Action,$NilesoftPath
     if ($UpdateVersion) { $arguments += ' -UpdateVersion ' + $UpdateVersion }
+    if ($RequireUpgrade) { $arguments += ' -RequireUpgrade' }
     if ($NoRestart) { $arguments += ' -NoRestart' }
     $elevated = Start-Process $powershell -Verb RunAs -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
     exit $elevated.ExitCode
@@ -470,12 +472,13 @@ try {
         if ((ConvertTo-HdrVersion $UpdateVersion) -le $currentVersion) { throw 'This update is not newer than the installed version.' }
         New-HdrProtectedDirectory $transaction
         $hasTransaction = $true
-        $archive = Join-Path $transaction 'update.zip'
-        $payload = Join-Path $transaction 'Package'
-        Receive-HdrUpdate $UpdateVersion $archive
-        Expand-HdrUpdate $archive $payload $UpdateVersion
-        & (Join-Path $payload 'Setup.ps1') -NoRestart -NilesoftPath $NilesoftPath
-        exit $LASTEXITCODE
+        $installer = Join-Path $transaction ('HDR-Control-' + $UpdateVersion + '-Setup.exe')
+        Receive-HdrUpdate $UpdateVersion $installer
+        # The installer runs Setup.ps1 in a separate process, where it takes the lock again.
+        $lock.ReleaseMutex()
+        $locked = $false
+        Invoke-HdrUpdateInstaller $installer
+        exit 0
     }
 
     $ownsMenu = (Test-Path -LiteralPath $menuKey) -and (Get-ItemProperty -LiteralPath $menuKey).Owner -eq $owner
@@ -523,13 +526,19 @@ try {
         [void][version]::TryParse([IO.File]::ReadAllText($previousVersionPath).Trim(),[ref]$previousVersion)
     }
 
+    $packageVersion = if ($Action -eq 'Install') {
+        ConvertTo-HdrVersion ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'VERSION')).Trim())
+    }
+    if ($RequireUpgrade -and ($Action -ne 'Install' -or -not $existingEntry -or -not $programFolder -or
+        -not $previousVersion -or $packageVersion -le $previousVersion)) {
+        throw 'The update requires an installed version older than this installer.'
+    }
+
     New-HdrProtectedDirectory $transaction
     $hasTransaction = $true
     if ($Action -eq 'Install') {
         New-HdrProtectedDirectory $next
         Write-Output 'Verifying the payload and preparing protected program files.'
-        Restore-HdrCommunityBundle $PSScriptRoot
-        $packageVersion = ConvertTo-HdrVersion ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'VERSION')).Trim())
         if ($hasShell -and ($installDir.Contains("'") -or $env:SystemRoot.Contains("'"))) { throw 'Nilesoft cannot use program paths containing apostrophes.' }
         foreach ($name in $runtimeFiles) {
             $file = Get-HdrPath (Join-Path $PSScriptRoot $name)

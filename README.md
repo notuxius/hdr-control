@@ -1,10 +1,10 @@
 # HDR Control
 
-Current source version: **1.7.3**.
+Current source version: **1.7.4**.
 
 Control HDR, automate switching, and adjust SDR brightness on Windows. Formerly **HDR Context Menu**.
 
-The GitHub repository is now `notuxius/hdr-control`. Older installed updaters that only recognize `hdr-context-menu` archive folders need a one-time manual upgrade with the HDR Control installer. Existing preferences are retained. The current updater accepts both archive names.
+If you have v1.7.3 or earlier, download and run the latest HDR Control installer once to switch to installer-based in-app updates.
 
 The desktop right-click action shows: **Enable HDR** when HDR is off and **Disable HDR** when it is on. With Nilesoft Shell, the action appears directly above **Display settings**.
 
@@ -133,7 +133,7 @@ Ideas for this project were inspired by:
 
 ## Install
 
-Download **HDR-Control-VERSION-Setup.exe** from the [latest release](https://github.com/notuxius/hdr-control/releases/latest) and run it. Alternatively, download the source ZIP, extract it, and run **Install.cmd**. Accept the Windows administrator prompt using your current account. Setup can restart Explorer when Nilesoft is installed, which may close open folder windows. If the restart cannot be confirmed, setup finishes and records a warning in its log. Run the installer again to update.
+Download **HDR-Control-VERSION-Setup.exe** from the [latest release](https://github.com/notuxius/hdr-control/releases/latest) and run it. Accept the Windows administrator prompt using your current account. Setup can restart Explorer when Nilesoft is installed, which may close open folder windows. If the restart cannot be confirmed, setup finishes and records a warning in its log. Run the installer again to update manually.
 
 - Windows 10/11, Windows PowerShell 5.1, Windows Script Host, and an active HDR-capable display are required.
 - Tested on Windows 11 with Nilesoft Shell 1.9.17. No monitor model restriction.
@@ -170,13 +170,11 @@ The public source contains no machine-specific user paths, credentials, or displ
 
 `VERSION` is the installed and displayed MAJOR.MINOR.PATCH version. Increment the patch for fixes, the minor for backward-compatible features, and the major for incompatible changes. Update checks compare version numbers numerically, never commit IDs, and never offer equal or older versions. Preview releases are excluded.
 
-To publish an update, commit the new `VERSION` and changes, then push an annotated `vMAJOR.MINOR.PATCH` tag matching `VERSION`. GitHub Actions tests the tagged source and publishes an immutable release. The updater checks the release status, archive size and SHA-256 digest before it extracts the scripts.
-
-To publish an update, commit the new `VERSION` and changes, then push an annotated `vMAJOR.MINOR.PATCH` tag matching `VERSION`. GitHub Actions tests the tagged source and publishes an immutable release. The updater checks the release status, archive size and SHA-256 digest before it extracts the scripts.
+To publish an update, commit the new `VERSION` and changes, then push an annotated `vMAJOR.MINOR.PATCH` tag matching `VERSION`. GitHub Actions tests the tagged source and publishes the installer and its checksum in an immutable release. The in-app updater checks the release status and verifies the installer's size and SHA-256 digest before running it.
 
 To build an installer locally, install Inno Setup 6 and run `powershell.exe -NoProfile -File installer\Build-Installer.ps1 -SourceCommit (git rev-parse HEAD)`. Outputs are written to `dist`. Use `-SourceRoot` to build an installer for an older extracted release without changing its source. Run silent setup in the signed-in administrator's session with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`. Add `/NoRestartShell=1` to keep Explorer running and `/LOG="C:\Path\HDR-Control-Setup.log"` to choose the log location. Setup returns a nonzero exit code if installation fails, including when the tray fails to start and setup rolls back.
 
-Run `powershell.exe -NoProfile -STA -File tests\Update.Tests.ps1` to verify version ordering, archive validation, installation, cancellation, and recovery using isolated files and mocked installers.
+Run `powershell.exe -NoProfile -STA -File tests\Update.Tests.ps1` to verify version ordering, installer validation, installation, and cancellation using isolated files and mocked installers.
 
 ## License
 

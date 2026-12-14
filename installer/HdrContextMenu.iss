@@ -1,4 +1,4 @@
-; This bootstrapper delegates installation to the same Setup.ps1 as ZIP installs.
+; This bootstrapper delegates installation to Setup.ps1.
 #ifndef SourceRoot
   #error SourceRoot is required
 #endif
@@ -78,6 +78,8 @@ begin
   Parameters := '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ExpandConstant('{tmp}\HdrContextMenu\Setup.ps1') + '"';
   if ExpandConstant('{param:NoRestartShell|0}') = '1' then
     Parameters := Parameters + ' -NoRestart';
+  if ExpandConstant('{param:InAppUpdate|0}') = '1' then
+    Parameters := Parameters + ' -RequireUpgrade';
   if not WizardSilent then begin
     SetupProgress.SetText('Starting Windows PowerShell.', '');
     SetupProgress.Show;

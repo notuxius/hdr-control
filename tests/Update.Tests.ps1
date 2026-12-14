@@ -1,7 +1,6 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 . (Join-Path $repo 'Update-HdrApp.ps1') -FunctionsOnly
-Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 function Assert($Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
 function Reject([scriptblock]$Action,[string]$Message) {
     $rejected = $false
@@ -16,95 +15,40 @@ try {
     foreach ($invalid in @('01.0.0','1.0','1.0.0.0','v1.0.0','1.0.0-beta','1.0.0;exit')) {
         Reject { ConvertTo-HdrVersion $invalid } ('Accepted invalid stable version: ' + $invalid)
     }
-    $package = Join-Path $root 'hdr-control-1.1.0'
-    New-Item -ItemType Directory -Path $package | Out-Null
-    foreach ($name in Get-HdrPackageFiles) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination (Join-Path $package $name) }
-    [IO.File]::WriteAllText((Join-Path $package 'VERSION'), '1.1.0')
-    $good = Join-Path $root 'good.zip'
-    $zip = [IO.Compression.ZipFile]::Open($good,[IO.Compression.ZipArchiveMode]::Create)
-    try {
-        foreach ($name in Get-HdrPackageFiles) {
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,(Join-Path $package $name),('hdr-control-1.1.0/'+$name))
-        }
-    } finally { $zip.Dispose() }
+    $good = Join-Path $root 'HDR-Control-1.1.0-Setup.exe'
+    [IO.File]::WriteAllText($good, 'Mock installer contents')
+    $digest = 'sha256:' + (Get-FileHash -LiteralPath $good).Hash.ToLowerInvariant()
     $asset = [pscustomobject]@{
-        name = 'HDR-Control-v1.1.0-update.zip'; state = 'uploaded'
-        size = (Get-Item -LiteralPath $good).Length
-        digest = 'sha256:' + (Get-FileHash -LiteralPath $good).Hash.ToLowerInvariant()
+        name = 'HDR-Control-1.1.0-Setup.exe'; state = 'uploaded'
+        size = (Get-Item -LiteralPath $good).Length; digest = $digest
     }
-    $metadata = [pscustomobject]@{ tag_name = 'v1.1.0'; immutable = $true; assets = @($asset) }
-    function Invoke-RestMethod { param($Uri, $TimeoutSec, [switch]$UseBasicParsing) $metadata }
+    $metadata = [pscustomobject]@{ tag_name = 'v1.1.0'; immutable = $true; draft = $false; prerelease = $false; assets = @($asset) }
+    function Invoke-RestMethod {
+        param($Uri, $TimeoutSec, [switch]$UseBasicParsing)
+        Assert ($Uri -ceq 'https://api.github.com/repos/notuxius/hdr-control/releases/tags/v1.1.0') 'Update looked up an unexpected release'
+        $metadata
+    }
     function Invoke-WebRequest {
         param($Uri, $OutFile, $TimeoutSec, [switch]$UseBasicParsing)
-        Assert ($Uri -ceq 'https://github.com/notuxius/hdr-control/releases/download/v1.1.0/HDR-Control-v1.1.0-update.zip') 'Update used an unexpected download URL'
+        Assert ($Uri -ceq 'https://github.com/notuxius/hdr-control/releases/download/v1.1.0/HDR-Control-1.1.0-Setup.exe') 'Update used an unexpected download URL'
         Copy-Item -LiteralPath $good -Destination $OutFile
     }
-    $download = Join-Path $root 'download.zip'
+    $download = Join-Path $root 'download.exe'
     Receive-HdrUpdate '1.1.0' $download
+    Assert ((Get-FileHash -LiteralPath $download).Hash -eq (Get-FileHash -LiteralPath $good).Hash) 'Installer bytes differ'
+    Remove-Item -LiteralPath $download
     $metadata.immutable = $false
-    Reject { Receive-HdrUpdate '1.1.0' (Join-Path $root 'mutable.zip') } 'Accepted a mutable release'
-    Assert (-not (Test-Path -LiteralPath (Join-Path $root 'mutable.zip'))) 'Downloaded an archive from a mutable release'
+    Reject { Receive-HdrUpdate '1.1.0' $download } 'Accepted a mutable release'
     $metadata.immutable = $true
+    $asset.name = 'other.exe'
+    Reject { Receive-HdrUpdate '1.1.0' $download } 'Accepted a release without the requested installer'
+    $asset.name = 'HDR-Control-1.1.0-Setup.exe'
+    Assert (-not (Test-Path -LiteralPath $download)) 'Downloaded from an unaccepted release'
     $asset.digest = 'sha256:' + ('a' * 64)
-    Reject { Receive-HdrUpdate '1.1.0' $download } 'Accepted an archive with the wrong digest'
-
-    $staged = Join-Path $root 'Staged'
-    Expand-HdrUpdate $good $staged '1.1.0'
-    Assert ((Get-FileHash (Join-Path $staged 'Setup.ps1')).Hash -eq (Get-FileHash (Join-Path $repo 'Setup.ps1')).Hash) 'Staged package content differs'
-    Assert ((Get-FileHash (Join-Path $staged 'HdrApps.community.txt')).Hash -eq (Get-FileHash (Join-Path $repo 'HdrApps.community.txt')).Hash) 'Package did not include the offline community list'
-    # Renaming the repository changes GitHub's archive root, including old tags.
-    # Keep accepting cached archives from the original name, but no other repo.
-    foreach ($archiveRoot in @('hdr-context-menu-1.1.0','hdr-context-menu-v1.1.0','hdr-control-v1.1.0','unrelated-1.1.0','hdr-control-1.1.1')) {
-        $archivePath = Join-Path $root ($archiveRoot + '.zip')
-        $archiveDestination = Join-Path $root ('Root-' + $archiveRoot)
-        $zip = [IO.Compression.ZipFile]::Open($archivePath,[IO.Compression.ZipArchiveMode]::Create)
-        try {
-            foreach ($name in Get-HdrPackageFiles) {
-                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,(Join-Path $package $name),($archiveRoot+'/'+$name))
-            }
-        } finally { $zip.Dispose() }
-        if ($archiveRoot -in @('unrelated-1.1.0','hdr-control-1.1.1')) {
-            Reject { Expand-HdrUpdate $archivePath $archiveDestination '1.1.0' } ('Accepted wrong archive root: ' + $archiveRoot)
-        } else {
-            Expand-HdrUpdate $archivePath $archiveDestination '1.1.0'
-            Assert ((Get-FileHash (Join-Path $archiveDestination 'Setup.ps1')).Hash -eq (Get-FileHash (Join-Path $repo 'Setup.ps1')).Hash) ('Renamed/legacy archive content differs: ' + $archiveRoot)
-        }
-    }
-    $legacyRoot = Join-Path $root ('hdr-update-' + [Guid]::NewGuid().ToString('N'))
-    $legacyStage = Join-Path $legacyRoot 'Package'
-    New-Item -ItemType Directory -Path $legacyStage -Force | Out-Null
-    Copy-Item -LiteralPath $good -Destination (Join-Path $legacyRoot 'update.zip')
-    foreach ($name in Get-HdrPackageFiles) {
-        if ($name -notin @('HdrAutoEnabled.ico','HdrAutoExit.ico','HdrEnabledPaused.ico','HdrAutoIdle.ico','HdrApps.community.txt','HdrProfiles.ps1','ProfilesUi.cs','ProcessGridTheme.cs','HdrLocation.cs')) { Copy-Item -LiteralPath (Join-Path $staged $name) -Destination $legacyStage }
-    }
-    Restore-HdrCommunityBundle $legacyStage
-    Assert ((Get-FileHash (Join-Path $legacyStage 'HdrAutoEnabled.ico')).Hash -eq (Get-FileHash (Join-Path $repo 'HdrAutoEnabled.ico')).Hash) 'Legacy updater did not recover the auto-enabled tray icon'
-    Assert ((Get-FileHash (Join-Path $legacyStage 'HdrApps.community.txt')).Hash -eq (Get-FileHash (Join-Path $repo 'HdrApps.community.txt')).Hash) 'Legacy updater could not recover the bundled list from its archive'
-    foreach ($module in @('HdrProfiles.ps1','ProfilesUi.cs','ProcessGridTheme.cs','HdrLocation.cs')) { Assert ((Get-FileHash (Join-Path $legacyStage $module)).Hash -eq (Get-FileHash (Join-Path $repo $module)).Hash) ('Legacy updater did not recover '+$module) }
-    Remove-Item -LiteralPath (Join-Path $legacyStage 'HdrApps.community.txt')
-    Add-Content -LiteralPath (Join-Path $legacyStage 'Setup.ps1') -Value '# altered'
-    Reject { Restore-HdrCommunityBundle $legacyStage } 'Legacy recovery accepted a mismatched archive'
-    Assert (-not (Test-Path (Join-Path $legacyStage 'HdrApps.community.txt'))) 'Failed recovery wrote the list'
-    foreach ($case in @('traversal','absolute','duplicate','missing','mismatch')) {
-        $bad = Join-Path $root ($case + '.zip')
-        Copy-Item -LiteralPath $good -Destination $bad
-        $zip = [IO.Compression.ZipFile]::Open($bad,[IO.Compression.ZipArchiveMode]::Update)
-        try {
-            $entryName = switch ($case) {
-                'traversal' {'hdr-control-1.1.0/../escape.txt'}
-                'absolute' {'C:/escape.txt'}
-                'duplicate' {'hdr-control-1.1.0/Setup.ps1'}
-                'missing' { $zip.GetEntry('hdr-control-1.1.0/Setup.ps1').Delete(); $null }
-                'mismatch' { $zip.GetEntry('hdr-control-1.1.0/VERSION').Delete(); 'hdr-control-1.1.0/VERSION' }
-            }
-            if ($entryName) {
-                $writer = [IO.StreamWriter]::new($zip.CreateEntry($entryName).Open())
-                try { $writer.Write('9.0.0') } finally { $writer.Dispose() }
-            }
-        } finally { $zip.Dispose() }
-        Reject { Expand-HdrUpdate $bad (Join-Path $root ('Rejected-' + $case)) '1.1.0' } ('Accepted unsafe/incomplete archive: ' + $case)
-    }
-    Assert (-not (Test-Path -LiteralPath (Join-Path $root 'escape.txt'))) 'Archive escaped staging'
+    Reject { Receive-HdrUpdate '1.1.0' $download } 'Accepted an installer with the wrong digest'
+    $asset.digest = $digest
+    $asset.size++
+    Reject { Receive-HdrUpdate '1.1.0' $download } 'Accepted an installer with the wrong size'
 
     $installed = Join-Path $root 'HDR Control'
     New-Item -ItemType Directory -Path $installed | Out-Null
@@ -112,28 +56,38 @@ try {
     $script:fakeExit = 0
     $script:fakeCancel = $false
     $script:fakeCalls = 0
+    $script:installerCalls = 0
     function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$PassThru, $ErrorAction) {
-        $script:fakeCalls++
-        Assert ($FilePath -eq (Join-Path $PSHOME 'powershell.exe')) 'Unexpected elevated executable'
-        Assert ($Verb -eq 'RunAs' -and $WindowStyle -eq 'Hidden' -and $PassThru) 'Update did not request hidden elevation'
-        $expected = '-File "' + (Join-Path $installed 'Setup.ps1') + '" -UpdateVersion 1.1.0 -NoRestart'
-        Assert ($ArgumentList.EndsWith($expected)) 'Update must enter through installed Setup.ps1'
-        if ($script:fakeCancel) { throw 'Approval cancelled' }
-        if ($script:fakeExit -eq 0) { [IO.File]::WriteAllText((Join-Path $installed 'VERSION'),'1.1.0') }
+        Assert ($WindowStyle -eq 'Hidden' -and $PassThru) 'Update did not request hidden execution and a process handle'
+        if ($FilePath -eq $download) {
+            $script:installerCalls++
+            Assert (-not $Verb) 'The installer should inherit elevation from Setup.ps1'
+            Assert ($ArgumentList -ceq '/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NoRestartShell=1 /InAppUpdate=1') 'Installer flags are incorrect'
+        } else {
+            $script:fakeCalls++
+            Assert ($FilePath -eq (Join-Path $PSHOME 'powershell.exe') -and $Verb -eq 'RunAs') 'Unexpected elevation command'
+            $expected = '-File "' + (Join-Path $installed 'Setup.ps1') + '" -UpdateVersion 1.1.0 -NoRestart'
+            Assert ($ArgumentList.EndsWith($expected)) 'Update must enter through installed Setup.ps1'
+            if ($script:fakeCancel) { throw 'Approval cancelled' }
+            if ($script:fakeExit -eq 0) { [IO.File]::WriteAllText((Join-Path $installed 'VERSION'),'1.1.0') }
+        }
         $process = [pscustomobject]@{ExitCode=$script:fakeExit}
         $process | Add-Member ScriptMethod WaitForExit {}
         $process | Add-Member ScriptMethod Dispose {}
         return $process
     }
+    Invoke-HdrUpdateInstaller $download
     Install-HdrUpdate '1.1.0' $installed
     Assert ([IO.File]::ReadAllText((Join-Path $installed 'VERSION')) -eq '1.1.0') 'Installer did not apply the new version'
     [IO.File]::WriteAllText((Join-Path $installed 'VERSION'),'1.0.0')
     $script:fakeExit = 1
+    Reject { Invoke-HdrUpdateInstaller $download } 'Failed Windows installer must report failure'
     Reject { Install-HdrUpdate '1.1.0' $installed } 'Failed installer must report failure'
     $script:fakeCancel = $true
     Reject { Install-HdrUpdate '1.1.0' $installed } 'Cancelled approval must stop the update'
     Assert ($script:fakeCalls -eq 3) 'Update must elevate once per attempt'
-    'PASS: version ordering, archive integrity, unsafe archives, protected update entry point, failure, and cancelled approval.'
+    Assert ($script:installerCalls -eq 2) 'Update must run the verified installer once per attempt'
+    'PASS: version ordering, installer integrity, protected update entry point, silent installation, failure, and cancelled approval.'
 } finally {
     $full = [IO.Path]::GetFullPath($root)
     $expectedParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

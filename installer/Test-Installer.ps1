@@ -22,14 +22,14 @@ try {
         Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $fixture $name)
     }
     @'
-param([switch]$NoRestart)
+param([switch]$NoRestart, [switch]$RequireUpgrade)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Update-HdrApp.ps1') -FunctionsOnly
 foreach ($name in (@(Get-HdrPackageFiles) + 'HDR Control.exe' + 'LICENSE')) {
     if (-not [IO.File]::Exists((Join-Path $PSScriptRoot $name))) { throw "Missing embedded payload file $name." }
 }
-if (-not $NoRestart -or -not [Environment]::Is64BitProcess) { throw 'Setup did not use native PowerShell or pass NoRestart.' }
-Write-Output 'Verified native PowerShell, embedded files, and NoRestart.'
+if (-not $NoRestart -or -not $RequireUpgrade -or -not [Environment]::Is64BitProcess) { throw 'Setup did not use native PowerShell or pass the update switches.' }
+Write-Output 'Verified native PowerShell, embedded files, and update switches.'
 if ($env:HDR_INSTALLER_TEST_FAIL -eq '1') {
     [Console]::Error.WriteLine('Fixture injected a setup worker failure.')
     exit 37
@@ -40,12 +40,12 @@ if ($env:HDR_INSTALLER_TEST_FAIL -eq '1') {
     foreach ($exitCode in 0,7) {
         $log = Join-Path $root ("setup-$exitCode.log")
         $env:HDR_INSTALLER_TEST_FAIL = [string][int]($exitCode -eq 7)
-        $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NoRestartShell=1 /LOG="{0}"' -f $log
+        $arguments = '/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NoRestartShell=1 /InAppUpdate=1 /LOG="{0}"' -f $log
         $process = Start-Process -FilePath $smoke -ArgumentList $arguments -WindowStyle Hidden -PassThru
         try {
             if (-not $process.WaitForExit(30000)) { throw "Silent installer did not exit. Log: $log." }
             $diagnostics = Get-Content -LiteralPath $log -Raw
-            if ($process.ExitCode -ne $exitCode -or $diagnostics -notmatch 'Verified native PowerShell, embedded files, and NoRestart') {
+            if ($process.ExitCode -ne $exitCode -or $diagnostics -notmatch 'Verified native PowerShell, embedded files, and update switches') {
                 throw "Unexpected silent installer result. Log: $log."
             }
             if ($exitCode -eq 7 -and $diagnostics -notmatch 'Fixture injected a setup worker failure') {
