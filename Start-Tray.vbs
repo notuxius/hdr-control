@@ -1,8 +1,10 @@
 Option Explicit
-Dim shell, files, launcher
+Dim shell, files, launcher, programFiles
 Set shell = CreateObject("WScript.Shell")
 Set files = CreateObject("Scripting.FileSystemObject")
-launcher = files.BuildPath(shell.ExpandEnvironmentStrings("%ProgramData%\HdrSdrMenu"), "Toggle-HdrSdr.vbs")
+programFiles = shell.ExpandEnvironmentStrings("%ProgramW6432%")
+If programFiles = "%ProgramW6432%" Then programFiles = shell.ExpandEnvironmentStrings("%ProgramFiles%")
+launcher = files.BuildPath(files.BuildPath(programFiles, "HDR Control"), "Toggle-HdrSdr.vbs")
 If Not files.FileExists(launcher) Then
     MsgBox "Install HDR Control first.", 48, "HDR Control"
     WScript.Quit 1

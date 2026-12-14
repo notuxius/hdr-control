@@ -138,6 +138,8 @@ public static class GameWindowProbe {
             }
             if(action=="close profiles") { ((Button)window.CancelButton).PerformClick(); return ""; }
             if(action=="open games") window.Sections.SelectedIndex=1;
+            if(action=="open brightness") window.Sections.SelectedIndex=0;
+            if(action=="choose second display") window.DisplayPicker.SelectedIndex=1;
             if(action=="toggle community" || action=="read community") {
                 var check=window.Games.UseCommunityApps;
                 if(!check.Visible || !check.Enabled) throw new Exception("Community checkbox unavailable");
@@ -255,6 +257,7 @@ finally {$window.Dispose()}
 
 # Use the actual tray handlers and UI dispatcher, with simulated displays and storage.
 . (Join-Path $repo 'HdrTray.ps1')
+$script:hdrUpdateSettingsKey='HKEY_CURRENT_USER\Software\HdrControlSettingsTest-'+[Guid]::NewGuid().ToString('N')
 Add-Type 'namespace LocalHdrMenu { public static class DisplayApi { public static object[] Displays; public static object[] Read() { return Displays; } } }'
 function Get-HdrGameListRows {
     if($script:hdrTray.SettingsWindow.Handle -eq [IntPtr]::Zero) { $script:readBeforeShown=$true }
@@ -359,12 +362,8 @@ try {
     $script:failure=$null; $script:rejectSave=$false
     $script:hdrTray.AppSettings.PerformClick()
     Assert ($script:hdrTray.SettingsWindow.Handle -eq $handle -and [GameWindowProbe]::Inspect($handle,'read').StartsWith('1|')) 'Reopening settings lost its active tab or opened a second window'
-    Set-HdrTrayState (Get-HdrTrayState $script:hdrTray.LastDisplays)
-    $shortcuts=@($script:hdrTray.Displays.DropDownItems | Where-Object Name -eq SdrBrightness)
-    $shortcuts[0].PerformClick(); Pump 110
-    Assert ([GameWindowProbe]::Inspect($handle,'read') -eq '0|True|QQ==|4400') 'Switching tabs lost the selected brightness'
-    $shortcuts[1].PerformClick(); Pump 110
-    Assert ([GameWindowProbe]::Inspect($handle,'read') -eq '0|True|Qg==|2500') 'Monitor shortcut did not select its own monitor in the existing window'
+    Assert ([GameWindowProbe]::Inspect($handle,'open brightness') -eq '0|True|QQ==|4400') 'Switching tabs lost the selected brightness'
+    Assert ([GameWindowProbe]::Inspect($handle,'choose second display') -eq '0|True|Qg==|2500') 'Display picker did not switch to the second monitor'
     [void][GameWindowProbe]::Inspect($handle,'edit brightness')
     Pump 550
     Assert ($script:brightnessWrites -eq 2 -and $script:target -eq 'Qg==' -and $script:level -eq 4400) ('Brightness autosave used the wrong target, level or write count: '+$script:failure)
@@ -384,6 +383,7 @@ try {
     $reopened=$script:hdrTray.SettingsWindow
     $watch.Restart()
     while ($reopened.Handle -eq [IntPtr]::Zero -and $watch.ElapsedMilliseconds -lt 5000) { Pump 30 }
+    Assert ([GameWindowProbe]::Inspect($reopened.Handle,'read').StartsWith('0|')) 'Reopening Settings should return to the SDR brightness tab'
     [void][GameWindowProbe]::Inspect($reopened.Handle,'open games')
     Assert ([GameWindowProbe]::Inspect($reopened.Handle,'read community') -eq 'False') 'Reopening settings lost the saved community preference'
     [LocalHdrMenu.DisplayApi]::Displays=@()
@@ -392,6 +392,19 @@ try {
     [void][GameWindowProbe]::Inspect($reopened.Handle,'clear alias')
     [void][GameWindowProbe]::Inspect($reopened.Handle,'close profiles'); Pump 200
     Assert ($script:profileWrites -eq 5 -and $script:config.Monitors[0].Alias -ceq '' -and $script:config.Monitors[0].ModelName -eq 'Same model') ('Closing Profiles did not save the cleared alias and original model: '+$script:failure)
+    Assert $reopened.IsDisposed 'Closing Profiles did not close Settings'
+    Show-HdrAppSettings
+    $restored=$script:hdrTray.SettingsWindow
+    $watch.Restart()
+    do {
+        Pump 30
+        $profilesReady=$restored.Handle -ne [IntPtr]::Zero -and [GameWindowProbe]::Inspect($restored.Handle,'read').StartsWith('2|True|')
+    } until ($profilesReady -or $watch.ElapsedMilliseconds -ge 5000)
+    Assert $profilesReady 'Reopening Settings did not restore the Profiles tab and load its data'
+    [void][GameWindowProbe]::Inspect($restored.Handle,'close'); Pump 120
     Assert (-not $script:failure) $script:failure
-} finally { Close-HdrTray }
-'PASS: one settings window, profile saves, per-display tray shortcuts, brightness autosave, close and reopen.'
+} finally {
+    Close-HdrTray
+    Remove-Item -LiteralPath ('Registry::'+$script:hdrUpdateSettingsKey) -ErrorAction SilentlyContinue
+}
+'PASS: one settings window, profile saves, brightness autosave, and tab restoration on reopen.'

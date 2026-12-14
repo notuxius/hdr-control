@@ -35,6 +35,13 @@ try {
     if (-not (Get-HdrStartupEnabled)) { throw 'Startup registration failed' }
     New-ItemProperty -LiteralPath $key -Name 'HDR Control.lnk' -PropertyType Binary -Value ([byte[]](3,0,0,0)) | Out-Null
     if (Get-HdrStartupEnabled) { throw 'Windows startup disable must be respected' }
+    $shortcutShell = New-Object -ComObject WScript.Shell
+    $link = $shortcutShell.CreateShortcut($hdrStartupLink)
+    $link.IconLocation = (Join-Path $hdrProgramDirectory 'HdrEnabled.ico')+',0'
+    $link.Save()
+    Set-HdrStartupEnabled $true -Refresh
+    $link = $shortcutShell.CreateShortcut($hdrStartupLink)
+    if ($link.IconLocation -ne ',0' -or (Get-HdrStartupEnabled)) { throw 'Startup shortcut refresh must use the executable icon and preserve the Windows startup disable' }
     Remove-ItemProperty -LiteralPath $key -Name 'HDR Control.lnk'
     Set-HdrAutomationPreference 'UseCommunityApps' $false
     if (-not (Get-HdrStartupEnabled)) { throw 'Community-list toggle must not break the default startup preference' }
@@ -45,9 +52,9 @@ try {
     $vbs = [IO.File]::ReadAllText((Join-Path $repo 'Toggle-HdrSdr.vbs')).Replace('HKCU\Software\HdrContextMenu\',($key.Replace('HKCU:','HKCU')+'\'))
     $launcher = Join-Path $temp 'Toggle-HdrSdr.vbs'
     [IO.File]::WriteAllText($launcher,$vbs)
-    [IO.File]::WriteAllText((Join-Path $temp 'HdrSdrMenu.ps1'), 'param($Action,[switch]$UpdateComplete) [IO.File]::WriteAllText((Join-Path $PSScriptRoot "result.txt"),"$Action/$($UpdateComplete.IsPresent)")')
+    [IO.File]::WriteAllText((Join-Path $temp 'HdrSdrMenu.ps1'), 'param($Action,[switch]$UpdateComplete,$SetupReady) [IO.File]::WriteAllText((Join-Path $PSScriptRoot "result.txt"),"$Action/$($UpdateComplete.IsPresent)/$SetupReady")')
     $sentinel = Join-Path $temp 'result.txt'
-    function Run-Launcher([string]$Arguments, [bool]$ShouldLaunch, [string]$Expected='Watch/False') {
+    function Run-Launcher([string]$Arguments, [bool]$ShouldLaunch, [string]$Expected='Watch/False/') {
         if (Test-Path -LiteralPath $sentinel) { Remove-Item -LiteralPath $sentinel }
         $process = Start-Process -FilePath "$env:SystemRoot\System32\cscript.exe" -ArgumentList ('//NoLogo "'+$launcher+'" '+$Arguments) -WindowStyle Hidden -Wait -PassThru
         if ($process.ExitCode -ne 0) { throw ('Launcher failed: '+$Arguments) }
@@ -57,7 +64,11 @@ try {
     Run-Launcher 'Startup' $false
     Run-Launcher 'Startup ""' $false
     Run-Launcher 'Startup "LaunchNow"' $true
-    Run-Launcher 'Startup "UpdateComplete"' $true 'Watch/True'
+    Run-Launcher 'Startup "UpdateComplete"' $true 'Watch/True/'
+    $nonce = '7b98f38e824e4287885b0e365787d43c'
+    Run-Launcher ('Startup "LaunchNow:' + $nonce + '"') $true ('Watch/False/' + $nonce)
+    Run-Launcher ('Startup "UpdateComplete:' + $nonce + '"') $true ('Watch/True/' + $nonce)
+    Run-Launcher 'Startup "LaunchNow:stale"' $false
     Run-Launcher 'Watch' $true
     Set-HdrStartupEnabled $true
     Set-ItemProperty -LiteralPath $key -Name StartWithWindows -Value 1

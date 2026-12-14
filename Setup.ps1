@@ -3,92 +3,229 @@
 param(
     [ValidateSet('Install','Uninstall')][string]$Action = 'Install',
     [string]$NilesoftPath = (Join-Path $env:SystemRoot 'nilesoft'),
-    [switch]$NoRestart
+    [switch]$NoRestart,
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$UpdateVersion,
+    [switch]$FunctionsOnly
 )
 $ErrorActionPreference = 'Stop'
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action {1} -NilesoftPath "{2}"' -f $PSCommandPath,$Action,$NilesoftPath
-    if ($NoRestart) { $arguments += ' -NoRestart' }
-    $elevated = Start-Process powershell.exe -Verb RunAs -ArgumentList $arguments -Wait -PassThru
-    exit $elevated.ExitCode
-}
-$installDir = Join-Path $env:ProgramData 'HdrSdrMenu'
-$runtime = Join-Path $installDir 'HdrSdrMenu.ps1'
-$locationExe = Join-Path $installDir 'HDR Control.exe'
-$locationBuild = $null
+. (Join-Path $PSScriptRoot 'HdrStartup.ps1')
+$installDir = Get-HdrProgramDirectory
+$programFiles = Split-Path $installDir
+$dataDir = $hdrSharedDirectory
+$legacyStateDir = Join-Path $dataDir 'state'
+$stateDir = $hdrStateDirectory
+$localAppData = Split-Path $stateDir
+$backupRoot = Join-Path $env:ProgramData 'HDR Control'
+$backupDir = Join-Path $backupRoot 'backups'
+$installLocations = @($installDir,$dataDir)
 $launcher = Join-Path $installDir 'Toggle-HdrSdr.vbs'
 $shortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'HDR Control.lnk'
 $legacyShortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'HDR Context Menu.lnk'
-$shortcutTarget = Join-Path $env:SystemRoot 'System32\wscript.exe'
-$shortcutArguments = '//NoLogo "{0}"' -f (Join-Path $installDir 'Start-Tray.vbs')
-$taskName = 'HdrSdrMenu-Label-' + $env:USERNAME
+$scriptHost = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $menuKey = 'HKCU:\Software\Classes\DesktopBackground\Shell\HdrToggle.LocalScript'
+$oldKey = 'HKCU:\Software\Classes\DesktopBackground\Shell\HdrSdrToggle.LocalScript'
 $owner = 'HdrSdrMenu.LocalScript.v1'
 $aboutProtocol = 'HKCU:\Software\Classes\notuxius-hdr-control'
-$config = Join-Path $NilesoftPath 'shell.nss'
-$importFile = Join-Path $NilesoftPath 'imports\hdr-context-menu.nss'
+$uninstallKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HdrContextMenu.Bootstrap'
+$preferencesKey = 'HKCU:\Software\HdrContextMenu'
 $importLine = "import 'imports/hdr-context-menu.nss'"
 $utf8 = New-Object Text.UTF8Encoding($true)
-$hasShell = Test-Path -LiteralPath $config
+$powershell = Join-Path $PSHOME 'powershell.exe'
+function Test-HdrStartMenuShortcut([string]$Path) {
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)
+    if ($link.TargetPath -eq $hdrLaunchTarget) { return $link.Arguments -eq $hdrLaunchArguments }
+    $oldArguments = $installLocations | ForEach-Object { '//NoLogo "{0}"' -f (Join-Path $_ 'Start-Tray.vbs') }
+    return $link.TargetPath -eq $scriptHost -and $link.Arguments -in $oldArguments
+}
 
-function Write-Text([string]$Path, [string]$Text) {
-    [IO.File]::WriteAllText($Path,$Text,$utf8)
-}
 function Set-HdrShortcutNotificationIdentity([string]$Path) {
-    # Windows resolves the toast sender's name from the Start shortcut with this ID.
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
-    $fileType=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
-    # PowerShell 5.1 needs the concrete AsTask<StorageFile> overload for this read.
-    $methods=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 }
-    $asTask=$methods | Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }
-    $read=$asTask.MakeGenericMethod($fileType).Invoke($null,@($fileType::GetFileFromPathAsync($Path)))
-    $file=$read.GetAwaiter().GetResult()
-    $properties=[Collections.Generic.Dictionary[string,object]]::new()
-    $properties.Add('System.AppUserModel.ID','Notuxius.HdrControl')
-    $asAction=$methods | Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' }
-    $write=$asAction.Invoke($null,@($file.Properties.SavePropertiesAsync($properties)))
-    [void]$write.GetAwaiter().GetResult()
-}
-function Backup-File([string]$Path) {
-    if (Test-Path -LiteralPath $Path) {
-        $backupDir = Join-Path $installDir 'backups'
-        New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-        Copy-Item -LiteralPath $Path -Destination (Join-Path $backupDir ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[IO.Path]::GetFileName($Path)))
-    }
-}
-function Get-HdrChangedRuntimeFiles([string]$Source,[string]$Destination,[string[]]$Files) {
-    if ([IO.Path]::GetFullPath($Source) -eq [IO.Path]::GetFullPath($Destination)) { return }
-    foreach ($name in $Files) {
-        $incoming = [IO.FileInfo]::new((Join-Path $Source $name))
-        $installed = [IO.FileInfo]::new((Join-Path $Destination $name))
-        if ($incoming.Exists -ne $installed.Exists -or ($incoming.Exists -and (
-            $incoming.Length -ne $installed.Length -or
-            (Get-FileHash -LiteralPath $incoming.FullName).Hash -cne (Get-FileHash -LiteralPath $installed.FullName).Hash))) {
-            $name
+    if (-not ('LocalHdrMenu.ShortcutIdentity' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+namespace LocalHdrMenu {
+    public static class ShortcutIdentity {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PropertyKey {
+            public Guid Format;
+            public uint Id;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Vector {
+            public uint Count;
+            public IntPtr Data;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct PropertyValue {
+            [FieldOffset(0)] public ushort Type;
+            [FieldOffset(8)] public IntPtr Text;
+            [FieldOffset(8)] private Vector storage;
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore {
+            void GetCount(out uint count);
+            void GetAt(uint index, out PropertyKey key);
+            void GetValue(ref PropertyKey key, out PropertyValue value);
+            void SetValue(ref PropertyKey key, ref PropertyValue value);
+            void Commit();
+        }
+
+        public static void Set(string path, string appId) {
+            var shellLink = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046")));
+            var value = new PropertyValue { Type = (ushort)VarEnum.VT_LPWSTR, Text = Marshal.StringToCoTaskMemUni(appId) };
+            try {
+                var file = (IPersistFile)shellLink;
+                file.Load(path, 2);
+                var key = new PropertyKey { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };
+                ((IPropertyStore)shellLink).SetValue(ref key, ref value);
+                file.Save(path, true);
+            } finally {
+                Marshal.FreeCoTaskMem(value.Text);
+                Marshal.FinalReleaseComObject(shellLink);
+            }
         }
     }
 }
-function Save-HdrRuntimeSnapshot([string]$Directory,[string[]]$Files) {
-    $root = [IO.Directory]::CreateDirectory((Join-Path $Directory 'backups'))
-    if ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'The HDR Control backup folder is a link.' }
-    $name = 'runtime-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ',[Globalization.CultureInfo]::InvariantCulture) + '-' + [Guid]::NewGuid().ToString('N')
-    $snapshot = Join-Path $root.FullName $name
-    $staging = $snapshot + '.tmp'
-    [void][IO.Directory]::CreateDirectory($staging)
+'@
+    }
+    [LocalHdrMenu.ShortcutIdentity]::Set($Path,'Notuxius.HdrControl')
+}
+function Get-HdrPath([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Setup cannot use a link at $Path." }
+    return $item
+}
+
+function New-HdrProtectedDirectory([string]$Path, [string]$WriterSid) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    # Only the state directory grants the signed-in account Modify access.
+    $writer = if ($WriterSid) { "(A;OICI;0x1301bf;;;$WriterSid)" } else { '' }
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)' + $writer)
+    if (Get-HdrPath $Path) { throw "Setup staging directory already exists at $Path." }
+    [void][IO.Directory]::CreateDirectory($Path,$acl)
+}
+
+function Get-HdrShellProcessId {
+    if (-not ('LocalHdrMenu.SetupDesktop' -as [type])) {
+        Add-Type -Namespace LocalHdrMenu -Name SetupDesktop -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+'@
+    }
+    $window = [LocalHdrMenu.SetupDesktop]::GetShellWindow()
+    $shellProcessId = [uint32]0
+    [void][LocalHdrMenu.SetupDesktop]::GetWindowThreadProcessId($window,[ref]$shellProcessId)
+    return $shellProcessId
+}
+
+function Assert-HdrInteractiveUser([Security.Principal.SecurityIdentifier]$Sid, [int]$Session) {
+    if ($Session -ne 0) {
+        $shellProcessId = Get-HdrShellProcessId
+        if ($shellProcessId) {
+            $shell = Get-CimInstance Win32_Process -Filter "ProcessId=$shellProcessId AND SessionId=$Session"
+            if (-not $shell) { throw 'The Windows shell closed during setup. Open Explorer and retry.' }
+            $account = Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid
+            if ($account.ReturnValue -eq 0 -and $account.Sid -eq $Sid.Value) { return }
+        }
+    }
+    throw 'Run HDR Control Setup as the administrator account signed in to Windows. Start Windows Explorer first. Setup cannot use a different account or run as SYSTEM.'
+}
+
+function Move-HdrSetupItem([string]$Source, [string]$Destination, $Moves) {
+    $item = Get-HdrPath $Source
+    if (-not $item) { return }
+    if ($item.PSIsContainer) { [IO.Directory]::Move($Source,$Destination) }
+    else { [IO.File]::Move($Source,$Destination) }
+    if ($null -ne $Moves) { $Moves.Add(@($Source,$Destination)) }
+}
+
+function Move-HdrSetupData([string]$Previous, [string]$Destination, $Moves) {
+    $source = $Previous
+    $oldState = Get-HdrPath (Join-Path $Previous 'state')
+    if ($oldState) {
+        Assert-HdrProtectedPath $Previous
+        $source = $oldState.FullName
+    }
+    foreach ($name in 'HdrApps.custom.txt','HdrApps.detected.json','HdrApps.community.cache.txt','HdrProfiles.json','HdrDiagnostics.log','HdrDiagnostics.log.previous') {
+        $file = Get-HdrPath (Join-Path $source $name)
+        $target = Join-Path $Destination $name
+        if ($file -and -not $file.PSIsContainer -and -not (Get-HdrPath $target)) {
+            Move-HdrSetupItem $file.FullName $target $Moves
+        }
+    }
+}
+
+function Restore-HdrSetupData($Moves) {
+    for ($index = $Moves.Count - 1; $index -ge 0; $index--) {
+        $source,$destination = $Moves[$index]
+        Move-HdrSetupItem $destination $source
+    }
+}
+
+function Write-HdrSetupFile([string]$Path, [byte[]]$Content) {
+    $file = Get-HdrPath $Path
+    $pending = Join-Path ([IO.Path]::GetDirectoryName($Path)) ('.hdr-' + [guid]::NewGuid().ToString('N'))
     try {
-        foreach ($file in $Files) {
-            $path = Join-Path $Directory $file
-            if ([IO.File]::Exists($path)) { [IO.File]::Copy($path,(Join-Path $staging $file)) }
-        }
-        [IO.Directory]::Move($staging,$snapshot)
-    } finally {
-        if ([IO.Directory]::Exists($staging)) {
-            foreach ($file in $Files) { [IO.File]::Delete((Join-Path $staging $file)) }
-            [IO.Directory]::Delete($staging)
-        }
+        $stream = [IO.File]::Open($pending,[IO.FileMode]::CreateNew)
+        try { $stream.Write($Content,0,$Content.Length) } finally { $stream.Dispose() }
+        if ($file) { [IO.File]::Replace($pending,$Path,[NullString]::Value) }
+        else { [IO.File]::Move($pending,$Path) }
+    } finally { [IO.File]::Delete($pending) }
+}
+
+function Save-HdrSetupRegistry([string]$Path, [string]$Directory) {
+    $backup = Join-Path $Directory ([guid]::NewGuid().ToString('N') + '.reg')
+    if (Test-Path -LiteralPath $Path) {
+        & (Join-Path $env:SystemRoot 'System32\reg.exe') export ($Path.Replace(':\','\')) $backup /y | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not save $Path before setup." }
+    }
+    return @{ Path=$Path; Backup=$backup }
+}
+
+function Restore-HdrSetupRegistry($Snapshot) {
+    if (Test-Path -LiteralPath $Snapshot.Path) { Remove-Item -LiteralPath $Snapshot.Path -Recurse -Force }
+    if ([IO.File]::Exists($Snapshot.Backup)) {
+        & (Join-Path $env:SystemRoot 'System32\reg.exe') import $Snapshot.Backup | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not restore $($Snapshot.Path)." }
     }
 }
+
+function Get-HdrRuntimeSnapshotName {
+    return 'runtime-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ',[Globalization.CultureInfo]::InvariantCulture) + '-' + [Guid]::NewGuid().ToString('N')
+}
+
+function Save-HdrPreviousRuntime([string]$Previous,[string]$BackupDirectory) {
+    if (-not (Get-HdrPath $Previous)) { return }
+    $snapshot = Join-Path $BackupDirectory (Get-HdrRuntimeSnapshotName)
+    if ([IO.Path]::GetPathRoot($Previous) -eq [IO.Path]::GetPathRoot($snapshot)) {
+        Move-HdrSetupItem $Previous $snapshot
+    } else {
+        if (Get-ChildItem -LiteralPath $Previous -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+            throw "A previous runtime folder contains a link at $Previous."
+        }
+        Copy-Item -LiteralPath $Previous -Destination $snapshot -Recurse
+    }
+}
+
+function Remove-HdrSetupStaging([string]$Directory,[string]$Parent) {
+    $target = [IO.Path]::GetFullPath($Directory)
+    if ([IO.Path]::GetDirectoryName($target) -ne [IO.Path]::GetFullPath($Parent).TrimEnd('\') -or
+        [IO.Path]::GetFileName($target) -cnotmatch '^HdrSdrMenu-setup-[a-f0-9]{32}$') {
+        throw 'The setup staging path is outside its expected location.'
+    }
+    [void](Get-HdrPath $target)
+    if (Get-ChildItem -LiteralPath $target -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+        throw 'Setup staging contains a link.'
+    }
+    Remove-Item -LiteralPath $target -Recurse -Force
+}
+
 function Remove-HdrOldRuntimeSnapshots([string]$Directory,[string[]]$Files) {
     $path = Join-Path $Directory 'backups'
     if (-not [IO.Directory]::Exists($path) -or ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { return }
@@ -102,203 +239,523 @@ function Remove-HdrOldRuntimeSnapshots([string]$Directory,[string[]]$Files) {
         [IO.Directory]::Delete($snapshot.FullName)
     }
 }
-function Stop-Helper {
-    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    # Task Scheduler can leave the hidden child running; stop only this helper.
-    $session = (Get-Process -Id $PID).SessionId
-    $patterns = @(
-        ('(?i)-File\s+"' + [regex]::Escape($runtime) + '"\s+-Action\s+Watch(?:\s|$)'),
-        ('(?i)"' + [regex]::Escape($launcher) + '"\s+(?:Watch|Startup)(?:\s|$)')
-    )
-    Get-CimInstance Win32_Process | Where-Object {
-        $_.SessionId -eq $session -and $_.Name -in @('powershell.exe','wscript.exe') -and
-        ($_.CommandLine -match $patterns[0] -or $_.CommandLine -match $patterns[1])
-    } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Get-Process -Name 'HDR Control' -ErrorAction SilentlyContinue | Where-Object {
-        $_.SessionId -eq $session -and $_.Path -eq $locationExe
-    } | Stop-Process -Force -ErrorAction SilentlyContinue
-}
-function Refresh-Shell {
-    if ($hasShell -and -not $NoRestart) {
-        Start-Process -FilePath (Join-Path $NilesoftPath 'shell.exe') -ArgumentList '-restart','-silent' -WindowStyle Hidden -Wait
+function Get-HdrHelperProcess {
+    $locations = ($installLocations | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    $runtimePattern = '(?i)-File\s+"(?:' + $locations + ')\\HdrSdrMenu\.ps1"\s+-Action\s+Watch(?:\s|$)'
+    $launcherPattern = '(?i)"(?:' + $locations + ')\\Toggle-HdrSdr\.vbs"\s+(?:Watch|Startup)(?:\s|$)'
+    $locationReaders = $installLocations | ForEach-Object { Join-Path $_ 'HDR Control.exe' }
+    Get-CimInstance Win32_Process -Filter "SessionId=$session" | Where-Object {
+        ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match $runtimePattern) -or
+        ($_.Name -eq 'wscript.exe' -and $_.CommandLine -match $launcherPattern) -or
+        ($_.Name -eq 'HDR Control.exe' -and $_.ExecutablePath -in $locationReaders)
     }
 }
 
-try {
-    $ownsProtocol = (Test-Path -LiteralPath $aboutProtocol) -and (Get-ItemProperty -LiteralPath $aboutProtocol).Owner -eq $owner
-    if ($Action -eq 'Install' -and (Test-Path -LiteralPath $aboutProtocol) -and -not $ownsProtocol) { throw 'The HDR Control notification protocol is already registered by another app.' }
-    if ((Test-Path -LiteralPath $menuKey) -and (Get-ItemProperty -LiteralPath $menuKey).Owner -ne $owner) {
-        throw 'An unrelated menu entry already uses this registry key.'
+function Stop-HdrHelper {
+    if (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $taskName -TaskPath '\'
     }
-    $shortcutShell = New-Object -ComObject WScript.Shell
-    $ownsShortcut = $false
-    if (Test-Path -LiteralPath $shortcutPath) {
-        $existingShortcut = $shortcutShell.CreateShortcut($shortcutPath)
-        $ownsShortcut = $existingShortcut.TargetPath -eq $shortcutTarget -and $existingShortcut.Arguments -eq $shortcutArguments
-        if ($Action -eq 'Install' -and -not $ownsShortcut) {
-            throw 'An unrelated Start menu shortcut already uses HDR Control.lnk.'
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $helpers = @(Get-HdrHelperProcess)
+        if (-not $helpers.Count) { return }
+        foreach ($helper in $helpers) { Stop-Process -Id $helper.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The previous HDR Control helper did not exit. Close it from the tray and retry.'
+}
+
+function Start-HdrSetupTray([string]$Reason) {
+    $nonce = [guid]::NewGuid().ToString('N')
+    $name = 'Local\HdrSdrMenu.Setup.' + $nonce
+    $created = $false
+    $ready = [Threading.EventWaitHandle]::new($false,'AutoReset',$name,[ref]$created)
+    try {
+        if (-not $created) { throw 'Could not create the tray startup signal.' }
+        [void]$scheduler.GetFolder('\').GetTask($taskName).Run($Reason + ':' + $nonce)
+        if (-not $ready.WaitOne(20000) -or -not (Get-HdrHelperProcess | Where-Object Name -eq 'powershell.exe')) {
+            throw 'The tray did not become ready within 20 seconds. Check the HDR Control setup log and state\HdrDiagnostics.log.'
         }
+    } finally { $ready.Dispose() }
+}
+
+function Assert-HdrProtectedPath([string]$Path) {
+    $item = Get-HdrPath $Path
+    if (-not $item) { throw "Setup cannot find $Path." }
+    $acl = Get-Acl -LiteralPath $Path
+    $trusted = 'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+    $writers = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and -not ($_.PropagationFlags -band 'InheritOnly') -and
+        ($_.FileSystemRights -band $write) -and $_.IdentityReference.Value -notin $trusted
     }
-    $ownsLegacyShortcut = $false
-    if (Test-Path -LiteralPath $legacyShortcutPath) {
-        $legacyShortcut = $shortcutShell.CreateShortcut($legacyShortcutPath)
-        $ownsLegacyShortcut = $legacyShortcut.TargetPath -eq $shortcutTarget -and $legacyShortcut.Arguments -eq $shortcutArguments
-    }
-    if ($Action -eq 'Uninstall') {
-        Stop-Helper
-        if ($ownsProtocol) { Remove-Item -LiteralPath $aboutProtocol -Recurse }
-        . (Join-Path $PSScriptRoot 'HdrStartup.ps1')
-        Set-HdrStartupEnabled $false
-        if (Test-Path -LiteralPath $locationExe) { Remove-Item -LiteralPath $locationExe }
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath 'HKCU:\Software\Classes\AppUserModelId\Notuxius.HdrControl' -ErrorAction SilentlyContinue
-        Remove-ItemProperty -LiteralPath 'HKCU:\Software\HdrContextMenu' -Name StartWithWindows,StartupMigrated,UpdateOffer -ErrorAction SilentlyContinue
-        Remove-ItemProperty -LiteralPath 'HKCU:\Software\HdrContextMenu' -Name AutomaticHdr,UseCommunityApps,SettingsWindowPlacement -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath 'HKCU:\Software\HdrContextMenu\SdrBrightness' -Recurse -ErrorAction SilentlyContinue
-        if ($ownsShortcut) { Remove-Item -LiteralPath $shortcutPath }
-        if ($ownsLegacyShortcut) { Remove-Item -LiteralPath $legacyShortcutPath }
-        if ($hasShell) {
-            $text = [IO.File]::ReadAllText($config)
-            $updated = [regex]::Replace($text, '(?m)^\s*import [\x27\x22]imports/hdr-context-menu\.nss[\x27\x22]\s*\r?\n?', '')
-            if ($updated -ne $text) { Backup-File $config; Write-Text $config $updated }
-        }
-        if ((Test-Path -LiteralPath $importFile) -and [IO.File]::ReadAllText($importFile).StartsWith('// HDR Context Menu - managed by Setup.ps1')) {
-            Remove-Item -LiteralPath $importFile
-        }
-        if (Test-Path -LiteralPath $menuKey) { Remove-Item -LiteralPath $menuKey -Recurse }
-        foreach ($name in @('HdrSdrMenu.ps1','HdrTray.ps1','HdrProfiles.ps1','HdrStartup.ps1','ProfilesUi.cs','ProcessGridTheme.cs','TrayTheme.cs','HdrLocation.cs','Update-HdrApp.ps1','HdrApps.community.txt','VERSION','Start-Tray.vbs','Toggle-HdrSdr.vbs','HdrSdrMenu.ico','HdrEnabled.ico','HdrAutoEnabled.ico','HdrAutoExit.ico','HdrEnabledPaused.ico','HdrAutoIdle.ico','HdrDisabled.ico','HdrUnavailable.ico','HdrEnableAction.ico','HdrDisableAction.ico','HdrUnavailableAction.ico','MenuLabel.txt','MenuIcon.txt','Setup.ps1','hdr-context-menu.nss','package.commit')) {
-            $path = Join-Path $installDir $name
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
-        }
-        Refresh-Shell
-        Write-Output 'HDR Control removed. Configuration backups were retained.'
-        return
-    }
-    . (Join-Path $PSScriptRoot 'Update-HdrApp.ps1') -FunctionsOnly
-    Restore-HdrCommunityBundle $PSScriptRoot
-    $installedVersionPath = Join-Path $installDir 'VERSION'
-    $previousVersion = $null
-    if ([IO.File]::Exists($installedVersionPath)) {
-        [void][version]::TryParse([IO.File]::ReadAllText($installedVersionPath).Trim(),[ref]$previousVersion)
-    }
-    $packageVersion = ConvertTo-HdrVersion ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'VERSION')).Trim())
-    $packageFiles = @(Get-HdrPackageFiles)
-    foreach ($name in $packageFiles) {
-        if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) { throw "Package file missing: $name" }
-    }
-    $runtimeFiles = $packageFiles + @('LICENSE','package.commit')
-    $snapshotFiles = $runtimeFiles + 'HDR Control.exe'
-    if ($installDir.Contains("'") -or $env:SystemRoot.Contains("'")) { throw 'Installation paths cannot contain apostrophes.' }
-    if ((Test-Path -LiteralPath $importFile) -and -not [IO.File]::ReadAllText($importFile).StartsWith('// HDR Context Menu - managed by Setup.ps1')) {
-        throw 'An unrelated Nilesoft import already uses hdr-context-menu.nss.'
-    }
-    # Windows attributes desktop location access to the executable that requests it.
-    $buildDir = Join-Path ([IO.Path]::GetTempPath()) ('hdr-location-' + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $buildDir | Out-Null
-    $locationBuild = Join-Path $buildDir 'HDR Control.exe'
-    $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
-    & $compiler /nologo /target:winexe /optimize+ /reference:System.Device.dll "/out:$locationBuild" ("/win32icon:" + (Join-Path $PSScriptRoot 'HdrSdrMenu.ico')) (Join-Path $PSScriptRoot 'HdrLocation.cs')
-    if ($LASTEXITCODE -ne 0) { throw 'Could not build the HDR Control location reader.' }
-    New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-    # The limited logon helper needs to update its state file after elevated setup.
-    $acl = Get-Acl -LiteralPath $installDir
-    $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity.User,'Modify','ContainerInherit,ObjectInherit','None','Allow')
-    $acl.SetAccessRule($rule)
-    Set-Acl -LiteralPath $installDir -AclObject $acl
-    $changedFiles = @(Get-HdrChangedRuntimeFiles $PSScriptRoot $installDir $runtimeFiles)
-    if ($changedFiles.Count -and [IO.File]::Exists($runtime)) {
-        Save-HdrRuntimeSnapshot $installDir $snapshotFiles
-    }
-    Stop-Helper
-    Copy-Item -LiteralPath $locationBuild -Destination $locationExe -Force
-    foreach ($name in $changedFiles) {
-        $source = Join-Path $PSScriptRoot $name
-        $destination = Join-Path $installDir $name
-        if ($name -eq 'package.commit' -and -not [IO.File]::Exists($source)) { [IO.File]::Delete($destination) }
-        else { Copy-Item -LiteralPath $source -Destination $destination -Force }
-    }
-    New-Item -Path ($menuKey+'\command') -Force | Out-Null
-    New-ItemProperty -LiteralPath $menuKey -Name Owner -Value $owner -PropertyType String -Force | Out-Null
-    New-ItemProperty -LiteralPath $menuKey -Name Icon -Value (Join-Path $installDir 'HdrSdrMenu.ico') -PropertyType String -Force | Out-Null
-    & $runtime -Action Sync
-    if (-not $?) { throw 'Could not read the current HDR state.' }
-    $oldKey = 'HKCU:\Software\Classes\DesktopBackground\Shell\HdrSdrToggle.LocalScript'
-    if ((Test-Path -LiteralPath $oldKey) -and (Get-ItemProperty -LiteralPath $oldKey).Owner -eq $owner) {
-        Remove-Item -LiteralPath $oldKey -Recurse
-    }
-    Remove-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name HdrSdrMenuLabel -ErrorAction SilentlyContinue
-    if ($hasShell) {
-        New-Item -ItemType Directory -Path (Split-Path $importFile) -Force | Out-Null
-        $nss = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'hdr-context-menu.nss')).Replace('@@INSTALL@@',$installDir).Replace('@@WINDOWS@@',$env:SystemRoot)
-        $importText = "// HDR Context Menu - managed by Setup.ps1"+[Environment]::NewLine+$nss
-        if (-not [IO.File]::Exists($importFile) -or [IO.File]::ReadAllText($importFile) -cne $importText) {
-            Backup-File $importFile
-            Write-Text $importFile $importText
-        }
-        # Migrate only the exact inline block used by the original local version.
-        $modify = Join-Path $NilesoftPath 'imports\modify.nss'
-        if (Test-Path -LiteralPath $modify) {
-            $text = [IO.File]::ReadAllText($modify)
-            $pattern = '(?ms)^// HDR: build one live item from the Windows display helper\x27s current state\.\r?\nremove\(type="desktop".*?args=.*?\x27Off\x27 : \x27On\x27\)\)\r?\n?'
-            $updated = [regex]::Replace($text,$pattern,'')
-            if ($updated -ne $text) { Backup-File $modify; Write-Text $modify $updated }
-        }
-        $text = [IO.File]::ReadAllText($config)
-        if ($text -notmatch '(?m)^\s*import [\x27\x22]imports/hdr-context-menu\.nss[\x27\x22]') {
-            Backup-File $config
-            Write-Text $config ($text.TrimEnd()+"`r`n"+$importLine+"`r`n")
-        }
-    }
-    $taskAction = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\wscript.exe') -Argument ('//NoLogo "{0}" Startup "$(Arg0)"' -f $launcher)
-    # Keep the task for on-demand limited-user launches from elevated setup only.
-    $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-    . (Join-Path $installDir 'HdrStartup.ps1')
-    Register-HdrNotificationProtocol -RefreshShell
-    $startupPrefs=Get-ItemProperty -LiteralPath 'HKCU:\Software\HdrContextMenu' -ErrorAction SilentlyContinue
-    if (-not $startupPrefs.StartupMigrated) {
-        Set-HdrStartupEnabled ($null -eq $startupPrefs.StartWithWindows -or $startupPrefs.StartWithWindows -ne 0)
-        if (-not $startupPrefs) { New-Item -Path 'HKCU:\Software\HdrContextMenu' -Force | Out-Null }
-        New-ItemProperty -LiteralPath 'HKCU:\Software\HdrContextMenu' -Name StartupMigrated -Value 1 -PropertyType DWord -Force | Out-Null
-    } elseif (Test-HdrStartupShortcut -Legacy) {
-        Set-HdrStartupEnabled $true
-    }
-    Register-ScheduledTask -TaskName $taskName -Action $taskAction -Principal $principal -Settings $settings -Force | Out-Null
-    New-Item -ItemType Directory -Path (Split-Path $shortcutPath) -Force | Out-Null
-    # StorageFile cannot edit a link directly inside the protected Start menu folder.
-    $stagedShortcut = Join-Path $buildDir 'HDR Control.lnk'
-    $shortcut = $shortcutShell.CreateShortcut($stagedShortcut)
-    $shortcut.TargetPath = $shortcutTarget
-    $shortcut.Arguments = $shortcutArguments
-    $shortcut.WorkingDirectory = $installDir
-    $shortcut.IconLocation = (Join-Path $installDir 'HdrEnabled.ico') + ',0'
-    $shortcut.Description = 'HDR Control - HDR controls, automatic switching, and SDR brightness'
-    $shortcut.WindowStyle = 7
-    $shortcut.Save()
-    Set-HdrShortcutNotificationIdentity $stagedShortcut
-    Copy-Item -LiteralPath $stagedShortcut -Destination $shortcutPath -Force
-    if ($ownsLegacyShortcut) { Remove-Item -LiteralPath $legacyShortcutPath }
-    # Pass a one-time argument through Task Scheduler so explicit installation
-    # starts the limited-user tray even when the saved logon preference is off.
-    $scheduler = New-Object -ComObject Schedule.Service
-    $scheduler.Connect()
-    Refresh-Shell
-    $installedVersion = ConvertTo-HdrVersion ([IO.File]::ReadAllText($installedVersionPath).Trim())
-    if ($installedVersion -ne $packageVersion) { throw 'Installed version verification failed.' }
-    $launchReason = if ($previousVersion -and $installedVersion -gt $previousVersion) { 'UpdateComplete' } else { 'LaunchNow' }
-    [void]$scheduler.GetFolder('\').GetTask($taskName).Run($launchReason)
-    try { Remove-HdrOldRuntimeSnapshots $installDir $snapshotFiles }
-    catch { Write-Warning ('Could not prune old HDR Control runtime snapshots: '+$_.Exception.Message) }
-    Write-Output 'HDR Control installed. Open HDR Control from the Start menu or use the tray icon.'
-} catch {
-    # If an upgrade fails, resume the existing helper where possible.
-    if (Test-Path -LiteralPath $runtime) { Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue }
-    Write-Error $_ -ErrorAction Continue
-    exit 1
-} finally {
-    if ($locationBuild) {
-        if ($stagedShortcut -and (Test-Path -LiteralPath $stagedShortcut)) { Remove-Item -LiteralPath $stagedShortcut -Force }
-        if (Test-Path -LiteralPath $locationBuild) { Remove-Item -LiteralPath $locationBuild -Force }
-        [IO.Directory]::Delete($buildDir)
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted -or $writers) {
+        throw "Setup requires an administrator-protected path at $Path."
     }
 }
+
+function Assert-HdrNoAncestorLinks([string]$Path) {
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    while ($parent) {
+        [void](Get-HdrPath $parent)
+        $parent = [IO.Path]::GetDirectoryName($parent)
+    }
+}
+
+function Refresh-Shell {
+    if (-not $hasShell -or $NoRestart) { return }
+    $restart = $null
+    try {
+        $shellExe = Join-Path $NilesoftPath 'shell.exe'
+        Assert-HdrProtectedPath $shellExe
+        $previousShell = Get-HdrShellProcessId
+        if (-not $previousShell) { throw 'The current Explorer process could not be located.' }
+        Write-Output 'Refreshing the Nilesoft desktop menu.'
+        $restart = Start-Process -FilePath $shellExe -ArgumentList '-restart','-silent' -WindowStyle Hidden -PassThru
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $currentShell = Get-HdrShellProcessId
+            if ($currentShell -and $currentShell -ne $previousShell) {
+                Write-Output 'Explorer restarted and the desktop menu can reload.'
+                return
+            }
+            Start-Sleep -Milliseconds 200
+        } while ($deadline.Elapsed.TotalSeconds -lt 15)
+        $detail = if ($restart.HasExited -and $null -ne $restart.ExitCode) { " Nilesoft exit code: $($restart.ExitCode)." } else { '' }
+        throw ('A new Explorer process was not detected within 15 seconds.' + $detail)
+    } catch {
+        Write-Warning ('The Nilesoft desktop menu may need an Explorer restart. ' + $_.Exception.Message)
+    } finally {
+        if ($null -ne $restart) { $restart.Dispose() }
+    }
+}
+
+function Save-HdrSetupFile([string]$Path, [string]$Directory) {
+    $item = Get-HdrPath $Path
+    $backup = Join-Path $Directory ([guid]::NewGuid().ToString('N'))
+    if ($item) {
+        if ($item.PSIsContainer) { throw "Setup expected a file at $Path." }
+        [IO.File]::Copy($Path,$backup)
+    }
+    return @{ Path=$Path; Backup=$backup }
+}
+
+function Restore-HdrSetupFile($Snapshot) {
+    if ([IO.File]::Exists($Snapshot.Backup)) {
+        Write-HdrSetupFile $Snapshot.Path ([IO.File]::ReadAllBytes($Snapshot.Backup))
+    } elseif (Get-HdrPath $Snapshot.Path) {
+        [IO.File]::Delete($Snapshot.Path)
+    }
+}
+
+function Write-HdrShellConfig([string]$Path,[string]$Text) {
+    if ([IO.File]::Exists($Path)) {
+        Initialize-HdrBackups
+        $name = (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [IO.Path]::GetFileName($Path)
+        [IO.File]::Copy($Path,(Join-Path $backupDir $name))
+    }
+    Write-HdrSetupFile $Path ($utf8.GetPreamble() + $utf8.GetBytes($Text))
+}
+
+function Initialize-HdrBackups {
+    if (-not (Get-HdrPath $backupRoot)) { New-HdrProtectedDirectory $backupRoot }
+    Assert-HdrProtectedPath $backupRoot
+    [void][IO.Directory]::CreateDirectory($backupDir)
+    Assert-HdrProtectedPath $backupDir
+}
+
+function Set-HdrUninstallEntry {
+    $command = '"{0}" -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}" -Action Uninstall -NilesoftPath "{2}"' -f $powershell,(Join-Path $installDir 'Setup.ps1'),$NilesoftPath
+    $values = @{
+        DisplayName='HDR Control'; DisplayVersion=$packageVersion.ToString(); Publisher='notuxius'
+        DisplayIcon=(Join-Path $installDir 'HdrEnabled.ico'); InstallLocation=$installDir
+        UninstallString=$command; QuietUninstallString=($command + ' -NoRestart')
+        URLInfoAbout='https://github.com/notuxius/hdr-control'; Owner=$owner; OwnerSid=$identity.User.Value
+        NilesoftPath=$NilesoftPath
+    }
+    New-Item -Path $uninstallKey -Force | Out-Null
+    foreach ($value in $values.GetEnumerator()) {
+        New-ItemProperty -LiteralPath $uninstallKey -Name $value.Key -Value $value.Value -PropertyType String -Force | Out-Null
+    }
+    foreach ($flag in 'NoModify','NoRepair') {
+        New-ItemProperty -LiteralPath $uninstallKey -Name $flag -Value 1 -PropertyType DWord -Force | Out-Null
+    }
+    New-ItemProperty -LiteralPath $uninstallKey -Name LegacyBridge -Value ([int]$legacyBridge) -PropertyType DWord -Force | Out-Null
+}
+
+if ($FunctionsOnly) { return }
+
+$NilesoftPath = [IO.Path]::GetFullPath($NilesoftPath)
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $arguments = '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -Action {1} -NilesoftPath "{2}"' -f $PSCommandPath,$Action,$NilesoftPath
+    if ($UpdateVersion) { $arguments += ' -UpdateVersion ' + $UpdateVersion }
+    if ($NoRestart) { $arguments += ' -NoRestart' }
+    $elevated = Start-Process $powershell -Verb RunAs -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+    exit $elevated.ExitCode
+}
+
+$taskName = 'HdrSdrMenu-Label-' + ($identity.Name -split '\\')[-1]
+$taskArguments = '//NoLogo "{0}" Startup "$(Arg0)"' -f $launcher
+$legacyTaskArguments = '//NoLogo "{0}" Startup "$(Arg0)"' -f (Join-Path $dataDir 'Toggle-HdrSdr.vbs')
+$startupDirectory = [Environment]::GetFolderPath('Startup')
+$startupShortcut = Join-Path $startupDirectory 'HDR Control.lnk'
+$transactionName = 'HdrSdrMenu-setup-' + [guid]::NewGuid().ToString('N')
+$transaction = Join-Path $programFiles $transactionName
+$dataTransaction = Join-Path $env:ProgramData $transactionName
+$stateTransaction = Join-Path $localAppData $transactionName
+$next = Join-Path $transaction 'Current'
+$previous = Join-Path $transaction 'Previous'
+$legacyPrevious = Join-Path $dataTransaction 'Previous'
+$bridgeFiles = 'VERSION','Start-Tray.vbs','Toggle-HdrSdr.vbs'
+$moves = [Collections.Generic.List[object]]::new()
+$lock = [Threading.Mutex]::new($false,'Global\HdrSdrMenu.Setup')
+$locked = $false
+$hasTransaction = $false
+$hasDataTransaction = $false
+$hasStateTransaction = $false
+$dataCreated = $false
+$stateCreated = $false
+$stopped = $false
+$activated = $false
+$integrationStarted = $false
+$taskChanged = $false
+$preserveTransaction = $false
+try {
+    Write-Output 'Checking setup requirements and signed-in account.'
+    Assert-HdrInteractiveUser $identity.User $session
+    try { $locked = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'Another HDR Control installation is in progress.' }
+    [void](Get-HdrPath $env:ProgramData)
+    Assert-HdrProtectedPath $programFiles
+    $programFolder = Get-HdrPath $installDir
+    $existingEntry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
+    if ($existingEntry -and ($existingEntry.Owner -ne $owner -or $existingEntry.OwnerSid -ne $identity.User.Value)) {
+        throw 'This HDR Control installation belongs to a different Windows account.'
+    }
+    if ($programFolder -and ($existingEntry.InstallLocation -ne $installDir -or -not $programFolder.PSIsContainer)) {
+        throw "Setup cannot replace the unrecognized folder at $installDir."
+    }
+    if ($programFolder) { Assert-HdrProtectedPath $installDir }
+    Assert-HdrNoAncestorLinks $stateDir
+    $localState = Get-HdrPath $stateDir
+    if ($localState -and -not $localState.PSIsContainer) { throw "Setup expected a data directory at $stateDir." }
+    $dataFolder = Get-HdrPath $dataDir
+    $savedState = Get-HdrPath $legacyStateDir
+    $legacyRuntime = Get-HdrPath (Join-Path $dataDir 'HdrSdrMenu.ps1')
+    $migrateData = $dataFolder -and ($legacyRuntime -or $savedState -or $existingEntry.LegacyBridge -ne 1 -or (Get-HdrPath (Join-Path $dataDir 'backups')))
+    $legacyBridge = [bool]$legacyRuntime -or $existingEntry.LegacyBridge -eq 1
+    $createBridge = $Action -eq 'Install' -and $legacyBridge -and ($migrateData -or -not $dataFolder)
+    if ($dataFolder -and -not $migrateData) {
+        Assert-HdrProtectedPath $dataDir
+    }
+    if (-not $PSBoundParameters.ContainsKey('NilesoftPath') -and $existingEntry.NilesoftPath) { $NilesoftPath = $existingEntry.NilesoftPath }
+    $NilesoftPath = [IO.Path]::GetFullPath($NilesoftPath)
+    $config = Join-Path $NilesoftPath 'shell.nss'
+    $imports = Join-Path $NilesoftPath 'imports'
+    $importFile = Join-Path $imports 'hdr-context-menu.nss'
+    $modify = Join-Path $imports 'modify.nss'
+    $hasShell = [IO.File]::Exists($config)
+
+    if ($UpdateVersion) {
+        if ($Action -ne 'Install' -or $PSScriptRoot -ne $installDir -or -not $existingEntry) {
+            throw 'Use the installed HDR Control to request an in-app update.'
+        }
+        Assert-HdrProtectedPath $installDir
+        Assert-HdrProtectedPath $PSCommandPath
+        Assert-HdrProtectedPath (Join-Path $installDir 'Update-HdrApp.ps1')
+        . (Join-Path $PSScriptRoot 'Update-HdrApp.ps1') -FunctionsOnly
+        $currentVersion = ConvertTo-HdrVersion ([IO.File]::ReadAllText((Join-Path $installDir 'VERSION')).Trim())
+        if ((ConvertTo-HdrVersion $UpdateVersion) -le $currentVersion) { throw 'This update is not newer than the installed version.' }
+        New-HdrProtectedDirectory $transaction
+        $hasTransaction = $true
+        $archive = Join-Path $transaction 'update.zip'
+        $payload = Join-Path $transaction 'Package'
+        Receive-HdrUpdate $UpdateVersion $archive
+        Expand-HdrUpdate $archive $payload $UpdateVersion
+        & (Join-Path $payload 'Setup.ps1') -NoRestart -NilesoftPath $NilesoftPath
+        exit $LASTEXITCODE
+    }
+
+    $ownsMenu = (Test-Path -LiteralPath $menuKey) -and (Get-ItemProperty -LiteralPath $menuKey).Owner -eq $owner
+    $ownsOldKey = (Test-Path -LiteralPath $oldKey) -and (Get-ItemProperty -LiteralPath $oldKey).Owner -eq $owner
+    $ownsProtocol = (Test-Path -LiteralPath $aboutProtocol) -and (Get-ItemProperty -LiteralPath $aboutProtocol).Owner -eq $owner
+    if ($Action -eq 'Install' -and ((Test-Path -LiteralPath $aboutProtocol) -and -not $ownsProtocol)) { throw 'The HDR Control notification protocol is already registered by another app.' }
+    if ($Action -eq 'Install' -and ((Test-Path -LiteralPath $menuKey) -and -not $ownsMenu)) { throw 'An unrelated menu entry already uses the HDR Control registry key.' }
+    if ($hasShell) {
+        Assert-HdrNoAncestorLinks $NilesoftPath
+        Assert-HdrProtectedPath $NilesoftPath
+        Assert-HdrProtectedPath $config
+        if (Get-HdrPath $imports) { Assert-HdrProtectedPath $imports }
+        if (Get-HdrPath $importFile) { Assert-HdrProtectedPath $importFile }
+        if (Get-HdrPath $modify) { Assert-HdrProtectedPath $modify }
+    }
+    $ownsImport = $hasShell -and [IO.File]::Exists($importFile) -and [IO.File]::ReadAllText($importFile).StartsWith('// HDR Context Menu - managed by Setup.ps1')
+    if ($hasShell -and $Action -eq 'Install' -and [IO.File]::Exists($importFile) -and -not $ownsImport) { throw 'An unrelated Nilesoft import already uses hdr-context-menu.nss.' }
+
+    foreach ($path in $shortcutPath,$legacyShortcutPath,$startupShortcut) { [void](Get-HdrPath $path) }
+    $ownsShortcut = Test-HdrStartMenuShortcut $shortcutPath
+    if ($Action -eq 'Install' -and [IO.File]::Exists($shortcutPath) -and -not $ownsShortcut) { throw 'An unrelated Start menu shortcut already uses HDR Control.lnk.' }
+    $ownsLegacyShortcut = Test-HdrStartMenuShortcut $legacyShortcutPath
+
+    $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($task) {
+        $principal = $task.Principal.UserId
+        if ($principal -and $principal -notmatch '^S-1-') {
+            $principal = [Security.Principal.NTAccount]::new($principal).Translate([Security.Principal.SecurityIdentifier]).Value
+        }
+        if ($principal -ne $identity.User.Value -or $task.Actions.Count -ne 1 -or
+            $task.Actions[0].Execute -ne $scriptHost -or $task.Actions[0].Arguments -notin @($taskArguments,$legacyTaskArguments)) {
+            throw 'An unrelated scheduled task already uses the HDR Control task name.'
+        }
+        $taskXml = Export-ScheduledTask -TaskName $taskName -TaskPath '\'
+    }
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+
+    . (Join-Path $PSScriptRoot 'Update-HdrApp.ps1') -FunctionsOnly
+    $runtimeFiles = @(Get-HdrPackageFiles) + @('LICENSE','package.commit','HDR Control.exe')
+    $installedVersionPath = Join-Path $installDir 'VERSION'
+    $previousVersionPath = if ($programFolder) { $installedVersionPath } else { Join-Path $dataDir 'VERSION' }
+    $previousVersion = $null
+    if (Get-HdrPath $previousVersionPath) {
+        [void][version]::TryParse([IO.File]::ReadAllText($previousVersionPath).Trim(),[ref]$previousVersion)
+    }
+
+    New-HdrProtectedDirectory $transaction
+    $hasTransaction = $true
+    if ($Action -eq 'Install') {
+        New-HdrProtectedDirectory $next
+        Write-Output 'Verifying the payload and preparing protected program files.'
+        Restore-HdrCommunityBundle $PSScriptRoot
+        $packageVersion = ConvertTo-HdrVersion ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'VERSION')).Trim())
+        if ($hasShell -and ($installDir.Contains("'") -or $env:SystemRoot.Contains("'"))) { throw 'Nilesoft cannot use program paths containing apostrophes.' }
+        foreach ($name in $runtimeFiles) {
+            $file = Get-HdrPath (Join-Path $PSScriptRoot $name)
+            if ($file -and -not $file.PSIsContainer) { [IO.File]::Copy($file.FullName,(Join-Path $next $name)); continue }
+            if ($name -notin @('LICENSE','package.commit','HDR Control.exe')) { throw "Package file missing: $name" }
+        }
+        if (-not [IO.File]::Exists((Join-Path $next 'HDR Control.exe'))) { Build-HdrLocationReader $next (Join-Path $next 'HDR Control.exe') }
+        $stagedShortcut = Join-Path $transaction 'HDR Control.lnk'
+        Write-HdrLaunchShortcut $stagedShortcut
+        Set-HdrShortcutNotificationIdentity $stagedShortcut
+    }
+
+    Write-Output 'Stopping the previous helper and saving the installed state.'
+    $wasRunning = [bool](Get-HdrHelperProcess | Where-Object Name -eq 'powershell.exe')
+    $stopped = $true
+    Stop-HdrHelper
+    $registryPaths = @($preferencesKey,$uninstallKey)
+    if ($Action -eq 'Install' -or $ownsMenu) { $registryPaths += $menuKey }
+    if ($Action -eq 'Install' -or $ownsProtocol) { $registryPaths += $aboutProtocol }
+    if ($ownsOldKey) { $registryPaths += $oldKey }
+    $registryPaths += 'HKCU:\Software\Classes\AppUserModelId\Notuxius.HdrControl'
+    $registrySnapshots = @(foreach ($path in $registryPaths) { Save-HdrSetupRegistry $path $transaction })
+    $filePaths = @()
+    if ($Action -eq 'Install' -or $ownsShortcut) { $filePaths += $shortcutPath }
+    if ($ownsLegacyShortcut) { $filePaths += $legacyShortcutPath }
+    if ($Action -eq 'Install' -or (Test-HdrStartupShortcut) -or (Test-HdrStartupShortcut -Legacy)) { $filePaths += $startupShortcut }
+    if ($hasShell -and ($Action -eq 'Install' -or $ownsImport)) { $filePaths += @($config,$importFile) }
+    if ($hasShell -and $Action -eq 'Install') { $filePaths += $modify }
+    if ($legacyBridge -and -not $migrateData) {
+        $filePaths += @($bridgeFiles | ForEach-Object { Join-Path $dataDir $_ })
+    }
+    $fileSnapshots = @(foreach ($path in $filePaths) { Save-HdrSetupFile $path $transaction })
+
+    Write-Output 'Replacing the program files and preserving user state.'
+    Move-HdrSetupItem $installDir $previous
+    if ($migrateData -or $createBridge) {
+        New-HdrProtectedDirectory $dataTransaction
+        $hasDataTransaction = $true
+    }
+    if ($migrateData) { Move-HdrSetupItem $dataDir $legacyPrevious }
+    if ($createBridge) {
+        New-HdrProtectedDirectory $dataDir
+        $dataCreated = $true
+    }
+    if (($Action -eq 'Install' -or $migrateData) -and -not $localState) {
+        New-HdrProtectedDirectory $stateDir $identity.User.Value
+        $stateCreated = $true
+    }
+    if ($migrateData) { Move-HdrSetupData $legacyPrevious $stateDir $moves }
+    if ($Action -eq 'Install') {
+        [IO.Directory]::Move($next,$installDir)
+        $activated = $true
+    }
+
+    Write-Output 'Registering HDR Control with Windows.'
+    $integrationStarted = $true
+    if ($Action -eq 'Uninstall') {
+        if ($ownsProtocol) { Remove-Item -LiteralPath $aboutProtocol -Recurse }
+        Set-HdrStartupEnabled $false
+        if ($task) {
+            $taskChanged = $true
+            Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
+        }
+        foreach ($path in $menuKey,$oldKey,$uninstallKey,'HKCU:\Software\Classes\AppUserModelId\Notuxius.HdrControl') {
+            if (Test-Path -LiteralPath $path) {
+                if (($path -eq $menuKey -and -not $ownsMenu) -or ($path -eq $oldKey -and -not $ownsOldKey)) { continue }
+                Remove-Item -LiteralPath $path -Recurse
+            }
+        }
+        if (Test-Path -LiteralPath $preferencesKey) {
+            $names = 'StartWithWindows','StartupMigrated','UpdateOffer','AutomaticHdr','UseCommunityApps','SettingsWindowPlacement','ShowNotifications'
+            foreach ($name in $names) {
+                if ($name -in (Get-Item -LiteralPath $preferencesKey).GetValueNames()) { Remove-ItemProperty -LiteralPath $preferencesKey -Name $name }
+            }
+            $brightness = Join-Path $preferencesKey 'SdrBrightness'
+            if (Test-Path -LiteralPath $brightness) { Remove-Item -LiteralPath $brightness -Recurse }
+        }
+        if ($ownsShortcut) { [IO.File]::Delete($shortcutPath) }
+        if ($ownsLegacyShortcut) { [IO.File]::Delete($legacyShortcutPath) }
+        if ($legacyBridge) {
+            foreach ($name in $bridgeFiles) { [IO.File]::Delete((Join-Path $dataDir $name)) }
+        }
+        if ($ownsImport) {
+            $text = [IO.File]::ReadAllText($config)
+            $updated = [regex]::Replace($text, '(?m)^\s*import [\x27\x22]imports/hdr-context-menu\.nss[\x27\x22]\s*\r?\n?', '')
+            if ($updated -ne $text) { Write-HdrShellConfig $config $updated }
+            [IO.File]::Delete($importFile)
+        }
+    } else {
+        New-Item -Path ($menuKey+'\command') -Force | Out-Null
+        New-ItemProperty -LiteralPath $menuKey -Name Owner -Value $owner -PropertyType String -Force | Out-Null
+        New-ItemProperty -LiteralPath $menuKey -Name Icon -Value (Join-Path $installDir 'HdrSdrMenu.ico') -PropertyType String -Force | Out-Null
+        if ($ownsOldKey) { Remove-Item -LiteralPath $oldKey -Recurse }
+        if ($hasShell) {
+            [void][IO.Directory]::CreateDirectory($imports)
+            $escapedStateDir = $stateDir.Replace('\','\\')
+            $nss = [IO.File]::ReadAllText((Join-Path $installDir 'hdr-context-menu.nss')).Replace('@@INSTALL@@',$installDir).Replace('@@DATA@@',$escapedStateDir).Replace('@@WINDOWS@@',$env:SystemRoot)
+            $importText = "// HDR Context Menu - managed by Setup.ps1" + [Environment]::NewLine + $nss
+            if (-not [IO.File]::Exists($importFile) -or [IO.File]::ReadAllText($importFile) -cne $importText) { Write-HdrShellConfig $importFile $importText }
+            if ([IO.File]::Exists($modify)) {
+                $text = [IO.File]::ReadAllText($modify)
+                $pattern = '(?ms)^// HDR: build one live item from the Windows display helper\x27s current state\.\r?\nremove\(type="desktop".*?args=.*?\x27Off\x27 : \x27On\x27\)\)\r?\n?'
+                $updated = [regex]::Replace($text,$pattern,'')
+                if ($updated -ne $text) { Write-HdrShellConfig $modify $updated }
+            }
+            $text = [IO.File]::ReadAllText($config)
+            if ($text -notmatch '(?m)^\s*import [\x27\x22]imports/hdr-context-menu\.nss[\x27\x22]') {
+                Write-HdrShellConfig $config ($text.TrimEnd() + [Environment]::NewLine + $importLine + [Environment]::NewLine)
+            }
+        }
+
+        $startupPrefs = Get-ItemProperty -LiteralPath $preferencesKey -ErrorAction SilentlyContinue
+        if (-not $startupPrefs.StartupMigrated) {
+            Set-HdrStartupEnabled ($null -eq $startupPrefs.StartWithWindows -or $startupPrefs.StartWithWindows -ne 0) -Refresh
+            if (-not $startupPrefs) { New-Item -Path $preferencesKey -Force | Out-Null }
+            New-ItemProperty -LiteralPath $preferencesKey -Name StartupMigrated -Value 1 -PropertyType DWord -Force | Out-Null
+        } elseif ((Test-HdrStartupShortcut) -or (Test-HdrStartupShortcut -Legacy)) { Set-HdrStartupEnabled $true -Refresh }
+
+        $taskAction = New-ScheduledTaskAction -Execute $scriptHost -Argument $taskArguments
+        $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        $taskChanged = $true
+        Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $taskAction -Principal $principal -Settings $settings -Force | Out-Null
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($shortcutPath))
+        # Launchers can retain the old target or icon until they see the shortcut removed.
+        if ($ownsShortcut) { [IO.File]::Delete($shortcutPath) }
+        Write-HdrSetupFile $shortcutPath ([IO.File]::ReadAllBytes($stagedShortcut))
+        if ($ownsLegacyShortcut) { [IO.File]::Delete($legacyShortcutPath) }
+        Register-HdrNotificationProtocol -RefreshShell
+        Set-HdrUninstallEntry
+        $installedVersion = ConvertTo-HdrVersion ([IO.File]::ReadAllText($installedVersionPath).Trim())
+        if ($installedVersion -ne $packageVersion) { throw 'Installed version verification failed.' }
+        Write-Output 'Waiting for the signed-in tray helper.'
+        $launchReason = if ($previousVersion -and $installedVersion -gt $previousVersion) { 'UpdateComplete' } else { 'LaunchNow' }
+        Start-HdrSetupTray $launchReason
+        if ($legacyBridge) {
+            # Existing game shortcuts and older updaters expect these legacy paths.
+            foreach ($name in $bridgeFiles) {
+                Write-HdrSetupFile (Join-Path $dataDir $name) ([IO.File]::ReadAllBytes((Join-Path $installDir $name)))
+            }
+        }
+    }
+    if ([IO.Directory]::Exists($previous) -or [IO.Directory]::Exists($legacyPrevious)) {
+        try {
+            Initialize-HdrBackups
+            Save-HdrPreviousRuntime $previous $backupDir
+            Save-HdrPreviousRuntime $legacyPrevious $backupDir
+            Remove-HdrOldRuntimeSnapshots $backupRoot $runtimeFiles
+        } catch {
+            $preserveTransaction = $true
+            Write-Warning ('Could not archive or prune HDR Control snapshots: ' + $_.Exception.Message)
+        }
+    }
+    if ($Action -eq 'Uninstall' -and $legacyBridge -and (Get-HdrPath $dataDir)) {
+        try {
+            if (-not (Get-ChildItem -LiteralPath $dataDir -Force)) { [IO.Directory]::Delete($dataDir) }
+        } catch { Write-Warning ('Could not remove the empty legacy directory: ' + $_.Exception.Message) }
+    }
+    Refresh-Shell
+    if ($Action -eq 'Install') { Write-Output 'HDR Control installed. The tray helper is running.' }
+    else { Write-Output 'HDR Control removed. User files and configuration backups were retained.' }
+} catch {
+    $failure = $_
+    $rollbackErrors = [Collections.Generic.List[string]]::new()
+    if ($stopped) {
+        Write-Output 'Restoring the previous HDR Control installation.'
+        if ($taskChanged -and (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue)) {
+            try { Stop-HdrHelper } catch { $rollbackErrors.Add($_.Exception.Message) }
+        }
+        try {
+            if ($activated) { [IO.Directory]::Move($installDir,$next) }
+            Restore-HdrSetupData $moves
+            if ($stateCreated) {
+                Move-HdrSetupItem $stateDir $stateTransaction
+                $hasStateTransaction = $true
+            }
+            if ($dataCreated) { [IO.Directory]::Move($dataDir,(Join-Path $dataTransaction 'FailedData')) }
+            if ([IO.Directory]::Exists($legacyPrevious)) { [IO.Directory]::Move($legacyPrevious,$dataDir) }
+            if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Move($previous,$installDir) }
+        } catch { $rollbackErrors.Add($_.Exception.Message) }
+        if ($integrationStarted) {
+            foreach ($snapshot in $fileSnapshots) {
+                try { Restore-HdrSetupFile $snapshot } catch { $rollbackErrors.Add($_.Exception.Message) }
+            }
+            foreach ($snapshot in $registrySnapshots) {
+                try { Restore-HdrSetupRegistry $snapshot } catch { $rollbackErrors.Add($_.Exception.Message) }
+            }
+        }
+        if ($taskChanged) {
+            try {
+                if ($taskXml) { Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Xml $taskXml -Force | Out-Null }
+                elseif (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+                    Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
+                }
+            } catch { $rollbackErrors.Add($_.Exception.Message) }
+        }
+        if ($wasRunning -and $rollbackErrors.Count -eq 0) {
+            try {
+                if ($task) { [void]$scheduler.GetFolder('\').GetTask($taskName).Run('LaunchNow') }
+                else { throw 'The previous tray task is missing. Start HDR Control from the Start menu.' }
+            } catch { $rollbackErrors.Add($_.Exception.Message) }
+        }
+    }
+    Write-Error $failure -ErrorAction Continue
+    if ($rollbackErrors.Count) {
+        $preserveTransaction = $true
+        $recoveryPaths = @($transaction,$dataTransaction,$stateTransaction | Where-Object { [IO.Directory]::Exists($_) })
+        Write-Error ("Recovery files remain at $($recoveryPaths -join ', '). " + ($rollbackErrors -join ' | ')) -ErrorAction Continue
+    }
+    exit 1
+} finally {
+    if (-not $preserveTransaction) {
+        if ($hasTransaction) {
+            try { Remove-HdrSetupStaging $transaction $programFiles }
+            catch { Write-Warning ("Could not remove setup staging at $transaction. " + $_.Exception.Message) }
+        }
+        if ($hasDataTransaction) {
+            try { Remove-HdrSetupStaging $dataTransaction $env:ProgramData }
+            catch { Write-Warning ("Could not remove setup staging at $dataTransaction. " + $_.Exception.Message) }
+        }
+        if ($hasStateTransaction) {
+            try { Remove-HdrSetupStaging $stateTransaction $localAppData }
+            catch { Write-Warning ("Could not remove setup staging at $stateTransaction. " + $_.Exception.Message) }
+        }
+    }
+    if ($locked) { $lock.ReleaseMutex() }
+    $lock.Dispose()
+}
+exit 0

@@ -1,14 +1,87 @@
-﻿# Windows PowerShell 5.1 -STA. Tests the built-in grid boundary without saving rules.
+# Windows PowerShell 5.1 -STA. Run -LiveInput only in an isolated VM.
+param([switch]$LiveInput)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-$probePath=Join-Path $env:TEMP ('hdr-standard-picker-'+[Guid]::NewGuid().ToString('N')+'.cs')
-@"
+$probePath=Join-Path $env:TEMP ('hdr-window-picker-'+[Guid]::NewGuid().ToString('N')+'.cs')
+@'
 using System;
+using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 using LocalHdrMenu;
-public static class StandardPickerProbe {
-    public static RunningAppsPicker Create(string script) {return new RunningAppsPicker(script);}
+
+public static class PickerProbe {
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
+
+    public static string Pick(IntPtr target, string action) {
+        using(var settings=new Form {StartPosition=FormStartPosition.Manual,Bounds=new Rectangle(140,180,360,220)})
+        using(var timer=new Timer {Interval=500}) {
+            int tick=0,prompts=0;
+            bool completed=false,restored=false,sent=false,clickedDesktop=false;
+            string path=null,failure=null;
+            var targetPoint=new Point(230,270);
+            using(var picker=new RunningGamePicker(settings,retry=>{
+                if(retry!=(prompts>0)) failure="The initial and retry instructions arrived out of order.";
+                prompts++;
+            },result=>{
+                completed=true;
+                restored=settings.Visible;
+                path=result;
+                settings.Close();
+            })) {
+                timer.Tick+=delegate {
+                    if(++tick>=20) { settings.Close(); return; }
+                    if(!sent && prompts>0) {
+                        foreach(Form form in Application.OpenForms) {
+                            if(form.Visible) failure="A picker window appeared.";
+                        }
+                        if(failure!=null) { settings.Close(); return; }
+                        if(GetAncestor(WindowFromPoint(targetPoint),2)!=target) return;
+                        if(action=="escape") {
+                            sent=true;
+                            System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+                                keybd_event(0x1b,0,0,UIntPtr.Zero);
+                                keybd_event(0x1b,0,2,UIntPtr.Zero);
+                            });
+                        } else if(action=="right") {
+                            sent=true;
+                            Click(targetPoint,8,16);
+                        } else if(!clickedDesktop) {
+                            clickedDesktop=true;
+                            Click(new Point(40,120),2,4);
+                        } else if(prompts==2) {
+                            sent=true;
+                            Click(targetPoint,2,4);
+                        }
+                    }
+                };
+                settings.Shown+=delegate { picker.Start(); timer.Start(); };
+                Application.Run(settings);
+            }
+            if(failure!=null) throw new Exception(failure);
+            bool targetOpen=IsWindow(target);
+            if(!completed || !restored || !targetOpen) {
+                IntPtr window=GetAncestor(WindowFromPoint(targetPoint),2);
+                throw new Exception(String.Format("Picker {0} did not finish as expected. Completed: {1}. Settings restored: {2}. Target open: {3}. Prompts: {4}. Sent final input: {5}. Window at target point: {6} (expected {7}).",
+                    action,completed,restored,targetOpen,prompts,sent,window,target));
+            }
+            return path;
+        }
+    }
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr window);
+    static void Click(Point point,uint down,uint up) {
+        // Windows calls the hooks on the picker thread, which needs to keep pumping messages.
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+            Cursor.Position=point;
+            mouse_event(down,0,0,0,UIntPtr.Zero);
+            mouse_event(up,0,0,0,UIntPtr.Zero);
+        });
+    }
+
     [StructLayout(LayoutKind.Sequential)] struct RawDevice {public ushort Page,Usage;public uint Flags;public IntPtr Target;}
     [DllImport("user32.dll")] static extern uint GetRegisteredRawInputDevices([Out] RawDevice[] devices,ref uint count,uint size);
     public static bool HasMouseRegistration() {
@@ -20,75 +93,64 @@ public static class StandardPickerProbe {
         return false;
     }
 }
-"@ | Set-Content -LiteralPath $probePath -Encoding UTF8
-try {Add-Type -Path @((Join-Path $repo 'TrayTheme.cs'),(Join-Path $repo 'ProfilesUi.cs'),$probePath) -ReferencedAssemblies System.Windows.Forms,System.Drawing,UIAutomationProvider,UIAutomationTypes,WindowsBase}
-finally {Remove-Item -LiteralPath $probePath}
-function Assert($condition,$message) {if(-not $condition){throw $message}}
-function Pump($milliseconds) {$watch=[Diagnostics.Stopwatch]::StartNew();while($watch.ElapsedMilliseconds -lt $milliseconds){[Windows.Forms.Application]::DoEvents();Start-Sleep -Milliseconds 5}}
-function Complete($picker) {
-    $script:completed=0;$script:callbackThread=0
-    $picker.add_Completed({$script:completed++;$script:callbackThread=[Threading.Thread]::CurrentThread.ManagedThreadId})
-    $picker.Start();$deadline=[Diagnostics.Stopwatch]::StartNew()
-    while($script:completed -eq 0 -and $deadline.ElapsedMilliseconds -lt 15000){Pump 20}
-    Assert ($script:completed -eq 1 -and $script:callbackThread -eq [Threading.Thread]::CurrentThread.ManagedThreadId) 'Grid completion must be delivered once on the tray thread'
-}
-$production=[LocalHdrMenu.RunningAppsPicker]::new()
-$code=$production.GetType().GetField('childScript',[Reflection.BindingFlags]'Instance,NonPublic').GetValue($production);$production.Dispose()
-Assert ($code -match 'Out-GridView' -and $code -match 'Get-Process' -and $code -notmatch 'RunningAppsForm') 'Production must use the built-in process grid without creating custom UI'
-# Replace only the interactive grid; exercise real process enumeration and result serialization.
-$gridStub=@"
-function Out-GridView {
-    [CmdletBinding()] param([Parameter(ValueFromPipeline)]`$InputObject,[string]`$Title,[string]`$OutputMode)
-    begin {`$items=[Collections.Generic.List[object]]::new()}
-    process {`$items.Add(`$InputObject)}
-    end {
-        if(`$Title -ne 'Add running game' -or `$OutputMode -ne 'Single'){throw 'Wrong grid contract'}
-        if(`$items.Count -eq 0){throw 'No process rows'}
-        if(@(`$items | Group-Object Executable,Path | Where-Object Count -gt 1).Count){throw 'Duplicate rows'}
-        `$self=@(`$items | Where-Object {`$_.Executable -ieq 'powershell.exe' -and `$_.Path})
-        if(!`$self.Count){throw 'Current executable/path missing'}
-        `$self[0]
-    }
-}
-"@
-foreach($theme in @((Join-Path $repo 'ProcessGridTheme.cs'),(Join-Path $repo 'missing-theme.cs'))) {
-    $picker=[StandardPickerProbe]::Create($gridStub+[Environment]::NewLine+$code)
-    $picker.ThemePath=$theme
-    try {Complete $picker;Assert ($picker.SelectedExecutable -eq 'powershell.exe' -and $picker.SelectedPath -and $null -eq $picker.Error) ('Process grid selection failed: '+$picker.Error)} finally {$picker.Dispose()}
-}
-foreach($case in @('selection','unreadable','cancel','failure','malformed')) {
-    $path=if($case -eq 'unreadable'){''}else{'C:\Games\Grüße\Game.exe'}
-    $payload=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("Game.exe$([char]0)$path"))
-    $script=switch($case){
-        'cancel' {'exit 0'}
-        'failure' {"[Console]::Error.WriteLine('Test grid failure'); exit 1"}
-        'malformed' {"[Console]::WriteLine('bad payload')"}
-        default {"[Console]::WriteLine('$payload')"}
-    }
-    $picker=[StandardPickerProbe]::Create($script)
-    try {
-        Complete $picker
-        switch($case){
-            {$_ -in @('selection','unreadable')} {Assert ($picker.SelectedExecutable -eq 'Game.exe' -and $picker.SelectedPath -eq $path -and $null -eq $picker.Error) 'Executable/path transport failed'}
-            'cancel' {Assert (-not $picker.SelectedExecutable -and $null -eq $picker.Error) 'Cancel must not create a selection'}
-            'failure' {Assert ($picker.Error.Message -eq 'Test grid failure') 'Grid failure was lost'}
-            'malformed' {Assert ($null -ne $picker.Error -and -not $picker.SelectedExecutable) 'Malformed selection was accepted'}
-        }
-    } finally {$picker.Dispose()}
-}
-$picker=[StandardPickerProbe]::Create('Start-Sleep -Seconds 60')
+'@ | Set-Content -LiteralPath $probePath -Encoding UTF8
 try {
-    $picker.Start();$child=$picker.GetType().GetField('child',[Reflection.BindingFlags]'Instance,NonPublic').GetValue($picker)
-    $childId=$child.Id;$picker.Dispose();$deadline=[Diagnostics.Stopwatch]::StartNew()
-    while((Get-Process -Id $childId -ErrorAction SilentlyContinue) -and $deadline.ElapsedMilliseconds -lt 3000){Start-Sleep -Milliseconds 10}
-    Assert (-not (Get-Process -Id $childId -ErrorAction SilentlyContinue)) 'Tray shutdown left its grid process running'
-} finally {$picker.Dispose()}
+    Add-Type -Path @((Join-Path $repo 'TrayTheme.cs'),(Join-Path $repo 'ProfilesUi.cs'),$probePath) -ReferencedAssemblies System.Windows.Forms,System.Drawing,UIAutomationProvider,UIAutomationTypes,WindowsBase
+} finally {Remove-Item -LiteralPath $probePath}
+function Assert($condition,$message) {if(-not $condition){throw $message}}
+
 $icon=[Windows.Forms.NotifyIcon]::new();$left=[Windows.Forms.ContextMenuStrip]::new();$right=[Windows.Forms.ContextMenuStrip]::new()
 try {
     $tracker=[LocalHdrMenu.TrayPressTracker]::new($icon,$left,$right)
     $thread=$tracker.GetType().GetField('inputThread',[Reflection.BindingFlags]'Instance,NonPublic').GetValue($tracker)
-    Assert ($tracker.IsListening -and [StandardPickerProbe]::HasMouseRegistration()) 'Asynchronous mouse registration missing'
+    Assert ($tracker.IsListening -and [PickerProbe]::HasMouseRegistration()) 'Asynchronous mouse registration missing'
     $tracker.Dispose();$tracker.Dispose()
-    Assert (-not $thread.IsAlive -and -not [StandardPickerProbe]::HasMouseRegistration()) 'Mouse observer shutdown failed'
+    Assert (-not $thread.IsAlive -and -not [PickerProbe]::HasMouseRegistration()) 'Mouse observer shutdown failed'
 } finally {if($tracker){$tracker.Dispose()};$icon.Dispose();$left.Dispose();$right.Dispose()}
-'PASS: built-in grid contract, real process snapshot, selection/path transport, cancel, errors, child cleanup, and asynchronous mouse observer.'
+'PASS: running game picker compiled and asynchronous tray mouse observer started and stopped.'
+
+if (!$LiveInput) { return }
+$targetPath=Join-Path $env:TEMP ('Click Target '+[Guid]::NewGuid().ToString('N')+'.exe')
+$clickLog=$targetPath+'.click'
+$target=$null
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.IO;
+using System.Windows.Forms;
+public static class ClickTarget {
+    [STAThread] public static void Main() {
+        using(var form=new Form {Text="Game window fixture",StartPosition=FormStartPosition.Manual,Bounds=new Rectangle(160,200,320,180)}) {
+            var child=new Panel {Dock=DockStyle.Fill};
+            child.MouseDown+=delegate { File.WriteAllText(Application.ExecutablePath+".click","clicked"); };
+            form.Controls.Add(child);
+            Application.Run(form);
+        }
+    }
+}
+'@ -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $targetPath -OutputType WindowsApplication
+    $target=Start-Process -FilePath $targetPath -PassThru
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $target.Refresh()
+        if($target.MainWindowHandle -ne [IntPtr]::Zero) {break}
+        Start-Sleep -Milliseconds 25
+    } while (!$target.HasExited -and $watch.ElapsedMilliseconds -lt 8000)
+    Assert ($target.MainWindowHandle -ne [IntPtr]::Zero) 'Target window did not open'
+    $path=[PickerProbe]::Pick($target.MainWindowHandle,'left')
+    Assert ($path -eq $targetPath) "Click should return the executable under the child window after retry ($path)"
+    foreach($action in 'right','escape') {
+        $cancelledPath=[PickerProbe]::Pick($target.MainWindowHandle,$action)
+        Assert (!$cancelledPath) "$action should cancel without selecting an executable"
+    }
+    Assert (!(Test-Path -LiteralPath $clickLog)) 'A selection or cancellation click went through to the target'
+    'PASS: no picker window, left-click selects after retry, right-click and Escape restore Settings, and clicks do not reach the target.'
+} finally {
+    if($target) {
+        if(!$target.HasExited) {$target.Kill();$target.WaitForExit()}
+        $target.Dispose()
+    }
+    [IO.File]::Delete($targetPath)
+    [IO.File]::Delete($clickLog)
+}

@@ -119,7 +119,7 @@ try {
     finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
 
     # The launcher must queue from a fresh process without a tray UI or native display assembly.
-    Copy-Item -LiteralPath (Join-Path $repo 'HdrSdrMenu.ps1'),(Join-Path $repo 'HdrProfiles.ps1') -Destination $root
+    Copy-Item -LiteralPath (Join-Path $repo 'HdrSdrMenu.ps1'),(Join-Path $repo 'HdrProfiles.ps1'),(Join-Path $repo 'HdrStartup.ps1') -Destination $root
     Copy-Item -LiteralPath (Get-HdrProfilesPath) -Destination (Join-Path $root 'HdrProfiles.json')
     $probe=Join-Path $root 'LaunchProbe.ps1'
     [IO.File]::WriteAllText($probe,@'

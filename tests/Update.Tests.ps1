@@ -106,40 +106,34 @@ try {
     }
     Assert (-not (Test-Path -LiteralPath (Join-Path $root 'escape.txt'))) 'Archive escaped staging'
 
-    $installed = Join-Path $root 'Installed'
+    $installed = Join-Path $root 'HDR Control'
     New-Item -ItemType Directory -Path $installed | Out-Null
-    foreach ($name in Get-HdrPackageFiles) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination (Join-Path $installed $name) }
-    [IO.File]::WriteAllText((Join-Path $installed 'HdrApps.community.cache.txt'),'preserve downloaded list')
-    [IO.File]::WriteAllText((Join-Path $installed 'HdrApps.custom.txt'),'preserve custom list')
-    $script:fakeTarget = $installed
-    $script:fakeFail = $false
+    [IO.File]::WriteAllText((Join-Path $installed 'VERSION'),'1.0.0')
+    $script:fakeExit = 0
     $script:fakeCancel = $false
     $script:fakeCalls = 0
-    function Start-HdrInstaller([string]$Source) {
+    function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$PassThru, $ErrorAction) {
         $script:fakeCalls++
+        Assert ($FilePath -eq (Join-Path $PSHOME 'powershell.exe')) 'Unexpected elevated executable'
+        Assert ($Verb -eq 'RunAs' -and $WindowStyle -eq 'Hidden' -and $PassThru) 'Update did not request hidden elevation'
+        $expected = '-File "' + (Join-Path $installed 'Setup.ps1') + '" -UpdateVersion 1.1.0 -NoRestart'
+        Assert ($ArgumentList.EndsWith($expected)) 'Update must enter through installed Setup.ps1'
         if ($script:fakeCancel) { throw 'Approval cancelled' }
-        foreach ($name in Get-HdrPackageFiles) { Copy-Item -LiteralPath (Join-Path $Source $name) -Destination (Join-Path $script:fakeTarget $name) -Force }
-        $code = if ($script:fakeFail) { $script:fakeFail=$false; 1 } else { 0 }
-        $process = [pscustomobject]@{ExitCode=$code}
+        if ($script:fakeExit -eq 0) { [IO.File]::WriteAllText((Join-Path $installed 'VERSION'),'1.1.0') }
+        $process = [pscustomobject]@{ExitCode=$script:fakeExit}
         $process | Add-Member ScriptMethod WaitForExit {}
         $process | Add-Member ScriptMethod Dispose {}
         return $process
     }
-    Install-HdrUpdate $staged $installed (Join-Path $root 'Backup-success') '1.1.0'
+    Install-HdrUpdate '1.1.0' $installed
     Assert ([IO.File]::ReadAllText((Join-Path $installed 'VERSION')) -eq '1.1.0') 'Installer did not apply the new version'
-    Assert ($script:fakeCalls -eq 1) 'Successful update should install only once'
     [IO.File]::WriteAllText((Join-Path $installed 'VERSION'),'1.0.0')
-    $script:fakeFail=$true
-    Reject { Install-HdrUpdate $staged $installed (Join-Path $root 'Backup-failure') '1.1.0' } 'Failed installer must report failure'
-    Assert ([IO.File]::ReadAllText((Join-Path $installed 'VERSION')) -eq '1.0.0') 'Failed update did not restore the previous version'
-    Assert ($script:fakeCalls -eq 3) 'Failed update must run recovery exactly once'
-    $script:fakeCancel=$true
-    Reject { Install-HdrUpdate $staged $installed (Join-Path $root 'Backup-cancelled') '1.1.0' } 'Cancelled approval must stop the update'
-    Assert ([IO.File]::ReadAllText((Join-Path $installed 'VERSION')) -eq '1.0.0') 'Cancelled approval changed the installed version'
-    Assert ($script:fakeCalls -eq 4) 'Cancelled approval must not trigger a recovery installer'
-    Assert ([IO.File]::ReadAllText((Join-Path $installed 'HdrApps.community.cache.txt')) -eq 'preserve downloaded list') 'Update or rollback overwrote community cache'
-    Assert ([IO.File]::ReadAllText((Join-Path $installed 'HdrApps.custom.txt')) -eq 'preserve custom list') 'Update or rollback overwrote custom entries'
-    'PASS: semantic version ordering, package integrity, unsafe archives, direct installation, rollback, and cancelled approval.'
+    $script:fakeExit = 1
+    Reject { Install-HdrUpdate '1.1.0' $installed } 'Failed installer must report failure'
+    $script:fakeCancel = $true
+    Reject { Install-HdrUpdate '1.1.0' $installed } 'Cancelled approval must stop the update'
+    Assert ($script:fakeCalls -eq 3) 'Update must elevate once per attempt'
+    'PASS: version ordering, archive integrity, unsafe archives, protected update entry point, failure, and cancelled approval.'
 } finally {
     $full = [IO.Path]::GetFullPath($root)
     $expectedParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

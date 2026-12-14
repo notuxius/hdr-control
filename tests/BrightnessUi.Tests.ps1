@@ -20,6 +20,7 @@ Assert ([Runtime.InteropServices.Marshal]::SizeOf([type][LocalHdrMenu.Header]) -
 Assert ([Runtime.InteropServices.Marshal]::SizeOf([type][LocalHdrMenu.SdrLevel]) -eq 24) 'Unexpected white-level query size'
 Assert ([Runtime.InteropServices.Marshal]::SizeOf([type][LocalHdrMenu.SetSdrLevel]) -eq 28) 'Unexpected white-level write size'
 Assert ([Runtime.InteropServices.Marshal]::OffsetOf([type][LocalHdrMenu.SetSdrLevel],'FinalValue').ToInt32() -eq 24) 'Unexpected final-value flag offset'
+Assert ([Runtime.InteropServices.Marshal]::OffsetOf([type][LocalHdrMenu.PathInfo],'Source').ToInt32() -eq 8) 'Unexpected display source ID offset'
 [Windows.Forms.Application]::EnableVisualStyles()
 # Seed a temporary in-process location; rendering must not request real location.
 $locationType=[type][LocalHdrMenu.BrightnessLocation]
@@ -110,7 +111,11 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         $settings.ShowInTaskbar=$false
         $settings.StartPosition='Manual'
         $settings.Location=[Drawing.Point]::new(-30000,-30000)
+        $initialHeight=$settings.Height
         $settings.Show()
+        $workHeight=[Windows.Forms.Screen]::FromControl($settings).WorkingArea.Height
+        $expectedHeight=[Math]::Max($settings.MinimumSize.Height,[Math]::Min($initialHeight,$workHeight))
+        Assert ($settings.Height -eq $expectedHeight) "Settings opened at height $($settings.Height), expected $expectedHeight at scale $scale"
         $close=$settings.CancelButton
         $closeBounds=$close.RectangleToScreen($close.ClientRectangle)
         for($i=0;$i -lt $settings.Sections.TabPages.Count;$i++) {
@@ -191,15 +196,28 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
             Assert ($settings.MinimumSize -eq $expandedMinimum -and $settings.Bounds -eq $expandedBounds) "Expanded brightness layout changed window dimensions on tab $tab"
         }
         $unavailable=[LocalHdrMenu.MonitorBrightness]@{Name='HDR off';DisplayId='Qg==';PreferenceKey=('B'*64);HdrOff=$true;Runtime='Manual control'}
-        $settings.SetDisplays(@($unavailable)); $settings.SelectDisplay($unavailable.DisplayId)
+        $settings.SetDisplays(@($unavailable)); $settings.DisplayPicker.SelectedIndex=0
         $editor=$settings.Brightness
         Assert ($editor.Slider.Visible -and -not $editor.Slider.Enabled -and -not $editor.DaySlider.Visible) 'HDR off must keep the manual slider visible and disabled'
-        $notice=$settings.Sections.TabPages[0].Controls | Where-Object { $_.Controls.Text -contains 'Enable HDR' }
-        $enable=$notice.Controls | Where-Object Text -eq 'Enable HDR'
-        Assert ($enable.Visible -and $enable.Enabled -and $notice.Bottom -le $settings.DisplayPicker.Parent.Top -and $notice.Controls.Text -contains 'HDR is off. Enable HDR to adjust SDR brightness.') 'Expected the HDR notice and action above the brightness header'
+        $settings.Width=$settings.MinimumSize.Width
+        $footer=$close.Parent
+        $hdrActions=$footer.Controls | Where-Object { $_.Controls.Text -contains 'Enable HDR' }
+        $status=$hdrActions.Controls | Where-Object Text -eq 'HDR is off.'
+        $enable=$hdrActions.Controls | Where-Object Text -eq 'Enable HDR'
+        $disable=$hdrActions.Controls | Where-Object Text -eq 'Disable HDR'
+        $profileLink=$hdrActions.Controls | Where-Object { $_ -is [Windows.Forms.LinkLabel] }
+        $startup=$footer.Controls['StartWithWindows']
+        Assert ($status.Visible -and $enable.Visible -and $enable.Enabled -and -not $disable.Visible -and -not $profileLink.Visible) 'Only Enable HDR and the off status should be visible when HDR is off'
+        Assert ($enable.Right -le $status.Left -and $status.Right -le $startup.Left) 'The off status should sit between Enable HDR and the checkboxes'
+        Assert ($status.Top -eq $close.Top -and $enable.Top -eq $close.Top -and $enable.Bounds -eq $disable.Bounds) 'The HDR controls must align with Close and share one button position'
+        foreach($tab in @(1,2)) {
+            $settings.Sections.SelectedIndex=$tab
+            Assert (-not $status.Visible -and -not $enable.Visible -and -not $disable.Visible) 'The HDR controls must stay on the brightness tab'
+        }
+        $settings.Sections.SelectedIndex=0
         $unavailable.Busy=$true
         $settings.SetDisplays(@($unavailable))
-        Assert (-not $enable.Enabled) 'Enable HDR must be disabled during a pending display change'
+        Assert (-not $enable.Enabled -and -not $disable.Enabled) 'Both HDR buttons must be disabled during a pending display change'
         $unavailable.Busy=$false
         $value=$editor.Runtime.Parent.Parent.GetControlFromPosition(0,0)
         Assert ($value.Text -eq [string][char]0x2014) 'Missing brightness history should show a dash'
@@ -212,9 +230,31 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         Assert ($value.AccessibleName -eq 'Last used brightness 0%' -and $editor.Slider.Value -eq 0 -and -not $editor.Slider.Enabled) 'A remembered 0% must be visible and read-only'
         $unavailable.CurrentLevel=4500
         $unavailable.HdrOff=$false
+        $unavailable.HdrColorProfile='HDR Calibration'
         $settings.SetDisplays(@($unavailable))
         Assert ($value.AccessibleName -eq 'Manual brightness 70%' -and $editor.Slider.Enabled) 'Re-enabling HDR must restore the live level'
-        Assert (-not $notice.Visible) 'The HDR notice must disappear when HDR becomes enabled'
+        Assert ($profileLink.Visible -and $profileLink.Text -eq 'HDR profile: HDR Calibration' -and -not $status.Visible -and -not $enable.Visible -and $disable.Visible -and $disable.Enabled) 'HDR on must show its selected profile and only offer Disable HDR'
+        Assert ($profileLink.LinkArea.Start -eq 'HDR profile: '.Length -and $profileLink.LinkArea.Length -eq 'HDR Calibration'.Length) 'The selected profile name must be clickable'
+        $unavailable.HdrColorProfile=$null
+        $settings.SetDisplays(@($unavailable))
+        Assert ($profileLink.Visible -and $profileLink.TabStop -and $profileLink.Text -eq 'No HDR profile selected' -and $profileLink.LinkArea.Start -eq 0 -and -not $status.Visible) 'HDR on without a profile must offer a keyboard-accessible link'
+        Assert ($disable.Right -le $profileLink.Left -and $profileLink.Right -le $startup.Left -and $profileLink.Top -eq $close.Top) 'The no-profile link should sit beside Disable HDR'
+        $linkSize=[Windows.Forms.TextRenderer]::MeasureText($profileLink.Text,$profileLink.Font,$profileLink.Size,[Windows.Forms.TextFormatFlags]::WordBreak)
+        Assert ($linkSize.Width -le $profileLink.Width -and $linkSize.Height -le $profileLink.Height) "The no-profile link is clipped at scale $scale"
+        if($scale -eq 1) {
+            $request=[Collections.Generic.List[string]]::new()
+            $handler=[Action[string,object]]{ param($command,$displayId) $request.Add("$command $displayId") }
+            $flags=[Reflection.BindingFlags]'Instance,NonPublic'
+            $settings.GetType().GetEvent('Command',$flags).GetAddMethod($true).Invoke($settings,@($handler))
+            $click=[Windows.Forms.LinkLabel].GetMethod('OnLinkClicked',$flags)
+            foreach($profile in @($null,'HDR Calibration')) {
+                $unavailable.HdrColorProfile=$profile
+                $settings.SetDisplays(@($unavailable))
+                $click.Invoke($profileLink,@([Windows.Forms.LinkLabelLinkClickedEventArgs]::new($profileLink.Links[0])))
+            }
+            Assert (($request -join '|') -ceq 'ColorProfileSettings Qg==|ColorProfileSettings Qg==') 'Both profile links must request settings for the selected display'
+            $settings.GetType().GetEvent('Command',$flags).GetRemoveMethod($true).Invoke($settings,@($handler))
+        }
         $editor.LoadSettings(4100,2200,'Manual',480,1080,$false)
         $unavailable.LastUsedLevel=3500
         foreach ($off in @($true,$false)) {

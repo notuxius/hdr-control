@@ -33,6 +33,9 @@ try {
     foreach ($name in (@(Get-HdrPackageFiles) + 'LICENSE')) {
         Copy-Item -LiteralPath (Join-Path $SourceRoot $name) -Destination (Join-Path $stage $name) -ErrorAction Stop
     }
+    if (Get-Command Build-HdrLocationReader -ErrorAction SilentlyContinue) {
+        Build-HdrLocationReader $stage (Join-Path $stage 'HDR Control.exe')
+    }
     if ($SourceCommit) { [IO.File]::WriteAllText((Join-Path $stage 'package.commit'), $SourceCommit + "`n", [Text.UTF8Encoding]::new($false)) }
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     & $CompilerPath "/DSourceRoot=$stage" "/DAppVersion=$releaseVersion" "/DBuildOutput=$OutputDirectory" (Join-Path $PSScriptRoot 'HdrContextMenu.iss')

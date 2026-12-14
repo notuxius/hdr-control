@@ -296,7 +296,7 @@ try {
     Assert ($panel.Status.Text -like 'Current Windows level*') 'The saved checkmark did not return to the normal status'
     $b.HdrEnabled=$b.HdrActive=$false
     Update-HdrBrightnessPanel @($a,$b)
-    $window.SelectDisplay($b.DisplayId)
+    $window.DisplayPicker.SelectedIndex=1
     $panel=$window.Brightness
     Assert (-not $panel.Slider.Enabled -and -not $panel.Switching.Enabled) 'Uninitialized brightness must disable editing'
     Save-HdrBrightnessPanel ([LocalHdrMenu.MonitorBrightness]::Capture($panel))

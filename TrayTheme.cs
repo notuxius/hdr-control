@@ -31,7 +31,7 @@ namespace LocalHdrMenu {
     }
 
     public class DialogForm : Form {
-        // Shared for the helper's lifetime, including the running-app picker thread.
+        // Shared for the helper's lifetime across its window threads.
         public static Icon ApplicationIcon { get; set; }
         readonly Icon windowIcon;
         public DialogForm() {
@@ -69,7 +69,7 @@ namespace LocalHdrMenu {
         internal const int SettingsFooterHeight=64;
         internal Panel CreateSettingsFooter() {
             var footer=new Panel {Width=ClientSize.Width,Height=SettingsFooterHeight,Dock=DockStyle.Bottom};
-            var close=new DialogButton {Text="Close",Bounds=new Rectangle(footer.Width-124,12,100,38),
+            var close=new DialogButton(ButtonIcon.Close) {Text="Close",Bounds=new Rectangle(footer.Width-124,12,100,38),
                 Anchor=AnchorStyles.Top|AnchorStyles.Right};
             close.Click+=delegate { CloseSettings(); };
             footer.Controls.Add(close); Controls.Add(footer); CancelButton=close;
@@ -324,6 +324,8 @@ namespace LocalHdrMenu {
         string idleText="", confirmation;
 
         internal SaveStatusLabel() {
+            TextAlign=ContentAlignment.MiddleLeft;
+            UseCompatibleTextRendering=false;
             timer.Tick+=delegate {
                 timer.Stop();
                 if(!saving) ClearFeedback();
@@ -365,8 +367,7 @@ namespace LocalHdrMenu {
         protected override void OnPaint(PaintEventArgs e) {
             if(!saving) { base.OnPaint(e); return; }
             float scale=Font.Size/10f;
-            bool centered=TextAlign==ContentAlignment.MiddleLeft;
-            float centerY=(centered?ClientSize.Height:Font.Height)/2f;
+            float centerY=ClientSize.Height/2f;
             float x=7*scale, tip=centerY+5*scale;
             var color=Enabled?ForeColor:SystemColors.GrayText;
             e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
@@ -376,8 +377,8 @@ namespace LocalHdrMenu {
             }
             int left=(int)Math.Ceiling(15*scale);
             var caption=new Rectangle(left,0,Math.Max(0,Width-left),Height);
-            TextRenderer.DrawText(e.Graphics,DialogTheme.SavingCaption,Font,caption,color,TextFormatFlags.SingleLine|
-                TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix|(centered?TextFormatFlags.VerticalCenter:TextFormatFlags.Top));
+            TextRenderer.DrawText(e.Graphics,DialogTheme.SavingCaption,Font,caption,color,
+                TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
         }
         protected override void Dispose(bool disposing) {
             if(disposing) timer.Dispose();
@@ -540,12 +541,11 @@ namespace LocalHdrMenu {
                 footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 footer.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                 footer.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                updateStatus=new SaveStatusLabel { Name="UpdateStatus", Dock=DockStyle.Fill, Size=new Size(180,28),
-                    TextAlign=ContentAlignment.MiddleLeft, Margin=Padding.Empty };
+                updateStatus=new SaveStatusLabel { Name="UpdateStatus", Dock=DockStyle.Fill, Size=new Size(180,28), Margin=Padding.Empty };
                 footer.Controls.Add(updateStatus,0,0);
                 footer.SetColumnSpan(updateStatus,footer.ColumnCount);
                 lastUpdateCheck=new Label { Name="LastUpdateCheck", Text="Last checked: Never", Dock=DockStyle.Fill, Size=new Size(180,28),
-                    TextAlign=ContentAlignment.MiddleLeft, AutoEllipsis=true, UseMnemonic=false, Margin=Padding.Empty };
+                    TextAlign=ContentAlignment.MiddleLeft, UseCompatibleTextRendering=false, AutoEllipsis=true, UseMnemonic=false, Margin=Padding.Empty };
                 footer.Controls.Add(lastUpdateCheck,0,1);
                 footer.SetColumnSpan(lastUpdateCheck,footer.ColumnCount);
                 CheckUpdates=new DialogButton { Text="Check for updates", Size=new Size(180,36), Margin=Padding.Empty };
@@ -655,10 +655,9 @@ namespace LocalHdrMenu {
             var g=e.Graphics;
             var thumb=new NativeRect(); var channel=new NativeRect();
             SendMessage(Handle,0x419,IntPtr.Zero,ref thumb); SendMessage(Handle,0x41a,IntPtr.Zero,ref channel);
-            float scale=Font.Size/10f,x=(thumb.Left+thumb.Right)/2f,y=(thumb.Top+thumb.Bottom)/2f;
+            float scale=Font.Size/10f,x=(thumb.Left+thumb.Right)/2f,y=(ClientSize.Height-1)/2f;
             g.SmoothingMode=SmoothingMode.AntiAlias;
-            // Use Windows' actual thumb and channel geometry so the drawing stays
-            // aligned with native dragging, hit testing, arrow keys, and page steps.
+            // Keep the native horizontal geometry so dragging and page steps line up with the drawing.
             using(var track=new Pen(DialogTheme.Border,5*scale)) {
                 track.StartCap=track.EndCap=LineCap.Round; g.DrawLine(track,channel.Left,y,channel.Right,y);
             }
@@ -668,17 +667,23 @@ namespace LocalHdrMenu {
             float diameter=Math.Min(thumb.Right-thumb.Left,thumb.Bottom-thumb.Top),radius=diameter/2f;
             if(Enabled && (hovering || Focused)) using(var brush=new SolidBrush(DialogTheme.Selection)) g.FillEllipse(brush,x-radius-4*scale,y-radius-4*scale,diameter+8*scale,diameter+8*scale);
             using(var brush=new SolidBrush(Enabled?DialogTheme.Accent:DialogTheme.Muted)) g.FillEllipse(brush,x-radius,y-radius,diameter,diameter);
-            using(var brush=new SolidBrush(DialogTheme.Surface)) g.FillEllipse(brush,x-3*scale,y-3*scale,6*scale,6*scale);
+            using(var brush=new SolidBrush(BackColor)) g.FillEllipse(brush,x-3*scale,y-3*scale,6*scale,6*scale);
             if(Focused && ShowFocusCues) using(var pen=new Pen(DialogTheme.Accent,Math.Max(1,scale))) g.DrawEllipse(pen,x-radius-4*scale,y-radius-4*scale,diameter+8*scale,diameter+8*scale);
         }
     }
     // Keep the native combo box's keyboard, selection, and accessibility behavior,
     // while painting the whole closed field (including the native arrow area).
     public sealed class DialogComboBox : ComboBox {
+        enum JoinedEdge { None, Top, Bottom }
         [StructLayout(LayoutKind.Sequential)] struct NativeRect { public int Left,Top,Right,Bottom; }
         [StructLayout(LayoutKind.Sequential)] struct ComboInfo {
             public int Size; public NativeRect Item,Button; public int State;
             public IntPtr Combo,Edit,List;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct WindowPosition {
+            public IntPtr Window,InsertAfter;
+            public int X,Y,Width,Height;
+            public uint Flags;
         }
         [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr handle,ref ComboInfo info);
         [DllImport("user32.dll")] static extern IntPtr GetWindowDC(IntPtr handle);
@@ -686,20 +691,26 @@ namespace LocalHdrMenu {
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr handle,out NativeRect rect);
         [DllImport("user32.dll")] static extern bool InvalidateRect(IntPtr window,IntPtr rect,bool erase);
         sealed class PopupFrame : NativeWindow {
+            const uint noSize=0x0001,noMove=0x0002,showWindow=0x0040;
             [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window,int index);
             [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr window,int index,int value);
             [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int width,int height,uint flags);
             [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr window,IntPtr region,bool redraw);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
             [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr handle);
             [DllImport("uxtheme.dll",CharSet=CharSet.Unicode)] static extern int SetWindowTheme(IntPtr window,string application,string classes);
             readonly DialogComboBox owner;
             Size roundedSize;
             float roundedFontSize;
+            JoinedEdge edge,roundedEdge;
+            internal JoinedEdge FieldEdge {
+                get { return edge==JoinedEdge.Top?JoinedEdge.Bottom:edge==JoinedEdge.Bottom?JoinedEdge.Top:JoinedEdge.None; }
+            }
             internal PopupFrame(DialogComboBox owner) { this.owner=owner; }
             internal void Attach(IntPtr window) {
                 if(Handle==window) return;
                 if(Handle!=IntPtr.Zero) ReleaseHandle();
-                AssignHandle(window); roundedSize=Size.Empty;
+                AssignHandle(window); roundedSize=Size.Empty; edge=JoinedEdge.None;
                 if(SystemInformation.HighContrast) return;
                 // Remove the native light frame before the first animation or
                 // paint, rather than covering it after it has reached the screen.
@@ -709,15 +720,43 @@ namespace LocalHdrMenu {
                 DialogForm.DisableWindowTransitions(Handle);
                 SetWindowPos(Handle,IntPtr.Zero,0,0,0,0,0x0037); // FRAMECHANGED, no move/size/activate/z-order
             }
+            JoinedEdge FindEdge(Rectangle field,int y,int width,int height) {
+                var work=Screen.FromHandle(owner.Handle).WorkingArea;
+                if(width!=field.Width || height<=0 || !work.Contains(field)) return JoinedEdge.None;
+                bool fitsAbove=field.Top-height>=work.Top, fitsBelow=field.Bottom+height<=work.Bottom;
+                if(fitsAbove && (y<field.Top || !fitsBelow)) return JoinedEdge.Bottom;
+                return fitsBelow?JoinedEdge.Top:JoinedEdge.None;
+            }
+            void JoinField(IntPtr position) {
+                if(!owner.DroppedDown || IsWindowVisible(Handle)) return;
+                var next=(WindowPosition)Marshal.PtrToStructure(position,typeof(WindowPosition));
+                bool showing=(next.Flags&showWindow)!=0;
+                if(!showing && (next.Flags&(noSize|noMove))==(noSize|noMove)) return;
+                NativeRect rect;
+                if(!GetWindowRect(Handle,out rect)) return;
+                if((next.Flags&noSize)!=0) { next.Width=rect.Right-rect.Left; next.Height=rect.Bottom-rect.Top; }
+                var field=owner.RectangleToScreen(owner.ClientRectangle);
+                int x=(next.Flags&noMove)!=0?rect.Left:next.X,y=(next.Flags&noMove)!=0?rect.Top:next.Y;
+                edge=FindEdge(field,y,next.Width,next.Height);
+                if(edge!=JoinedEdge.None) {
+                    int joinedY=edge==JoinedEdge.Top?field.Bottom:field.Top-next.Height;
+                    if(x!=field.Left || y!=joinedY) {
+                        next.X=field.Left; next.Y=joinedY; next.Flags&=~noMove;
+                        Marshal.StructureToPtr(next,position,false);
+                    }
+                }
+                if(showing) { owner.Invalidate(); owner.Update(); }
+            }
             void UpdateShape() {
                 NativeRect rect;
                 if(!GetWindowRect(Handle,out rect)) return;
                 var size=new Size(rect.Right-rect.Left,rect.Bottom-rect.Top);
-                if(size.Width<2 || size.Height<2 || (size==roundedSize && owner.Font.Size==roundedFontSize)) return;
-                roundedSize=size; roundedFontSize=owner.Font.Size;
+                if(size.Width<2 || size.Height<2 || (size==roundedSize && owner.Font.Size==roundedFontSize && edge==roundedEdge)) return;
+                roundedSize=size; roundedFontSize=owner.Font.Size; roundedEdge=edge;
                 using(var g=Graphics.FromHwnd(Handle))
-                using(var path=DialogTheme.ControlOutline(size,owner.Font))
+                using(var path=owner.Outline(size,edge))
                 using(var region=new Region(path)) {
+                    region.Intersect(new Rectangle(Point.Empty,size));
                     IntPtr native=region.GetHrgn(g);
                     // Windows owns the region only when SetWindowRgn succeeds.
                     if(SetWindowRgn(Handle,native,true)==0) DeleteObject(native);
@@ -727,19 +766,21 @@ namespace LocalHdrMenu {
                 NativeRect rect;
                 if(dc==IntPtr.Zero || !GetWindowRect(Handle,out rect)) return;
                 using(var g=Graphics.FromHdc(dc))
-                using(var path=DialogTheme.ControlOutline(new Size(rect.Right-rect.Left,rect.Bottom-rect.Top),owner.Font))
-                using(var pen=new Pen(DialogTheme.Border)) {
+                using(var path=owner.Outline(new Size(rect.Right-rect.Left,rect.Bottom-rect.Top),edge))
+                using(var pen=new Pen(edge==JoinedEdge.None?DialogTheme.Border:DialogTheme.Accent)) {
                     g.SmoothingMode=SmoothingMode.AntiAlias; g.DrawPath(pen,path);
                 }
             }
             protected override void WndProc(ref Message m) {
                 if(SystemInformation.HighContrast) { base.WndProc(ref m); return; }
+                // Join during native positioning so the slide animation starts with the right bounds and region.
+                if(m.Msg==0x46) JoinField(m.LParam); // WM_WINDOWPOSCHANGING
                 if(m.Msg==0x14 && m.WParam!=IntPtr.Zero) { // WM_ERASEBKGND, including animation buffers
                     using(var g=Graphics.FromHdc(m.WParam)) g.Clear(DialogTheme.Surface);
                     m.Result=(IntPtr)1; return;
                 }
                 base.WndProc(ref m);
-                if(m.Msg==0x47) UpdateShape(); // WM_WINDOWPOSCHANGED, before the popup becomes visible
+                if(m.Msg==0x47) UpdateShape(); // WM_WINDOWPOSCHANGED
                 if(m.Msg==0x317 && m.WParam!=IntPtr.Zero) { PaintFrame(m.WParam); return; } // WM_PRINT
                 if(m.Msg!=0x85 && m.Msg!=0xf) return;
                 IntPtr dc=GetWindowDC(Handle); if(dc==IntPtr.Zero) return;
@@ -761,6 +802,21 @@ namespace LocalHdrMenu {
             UpdateMetrics();
         }
         int Px(float value) { return (int)Math.Round(value*Font.Size/10f); }
+        GraphicsPath Outline(Size size,JoinedEdge joined) {
+            if(joined==JoinedEdge.None) return DialogTheme.ControlOutline(size,Font);
+            const float left=.5f;
+            float right=size.Width-.5f,bottom=size.Height-.5f;
+            float d=Math.Min(14*Font.Size/10f,Math.Min(right-left,bottom-left));
+            var path=new GraphicsPath();
+            // Fill and window-region clipping close the path. Stroking leaves the shared edge open.
+            path.AddLine(left,-1,left,bottom-d/2);
+            path.AddArc(left,bottom-d,d,d,180,-90);
+            path.AddArc(right-d,bottom-d,d,d,90,-90);
+            path.AddLine(right,bottom-d/2,right,-1);
+            if(joined==JoinedEdge.Bottom)
+                using(var flip=new Matrix(1,0,0,-1,0,size.Height)) path.Transform(flip);
+            return path;
+        }
         void AttachPopup() {
             var info=new ComboInfo {Size=Marshal.SizeOf(typeof(ComboInfo))};
             if(popup!=null && GetComboBoxInfo(Handle,ref info) && info.List!=IntPtr.Zero) popup.Attach(info.List);
@@ -820,7 +876,8 @@ namespace LocalHdrMenu {
             using(var background=new SolidBrush(Parent==null?DialogTheme.Background:Parent.BackColor)) g.FillRectangle(background,ClientRectangle);
             g.SmoothingMode=SmoothingMode.AntiAlias;
             Color edge=Enabled && (Focused || DroppedDown)?DialogTheme.Accent:hovering && Enabled?DialogTheme.Muted:DialogTheme.Border;
-            using(var path=DialogTheme.ControlOutline(ClientSize,Font))
+            var joined=DroppedDown?popup.FieldEdge:JoinedEdge.None;
+            using(var path=Outline(ClientSize,joined))
             using(var fill=new SolidBrush(DialogTheme.Surface)) using(var pen=new Pen(edge)) { g.FillPath(fill,path); g.DrawPath(pen,path); }
             var bounds=new Rectangle(Px(12),0,Math.Max(0,Width-Px(48)),Height);
             int index=ValueIndex;
@@ -844,28 +901,49 @@ namespace LocalHdrMenu {
             base.WndProc(ref m);
         }
     }
+    // Positive values are Segoe MDL2 Assets code points.
+    internal enum ButtonIcon {
+        EnableHdr=-1, DisableHdr=-2, None=0, Add=0xE710, Brightness=0xE706, Browse=0xE8B7, Calibration=0xE790, Close=0xE711,
+        Copy=0xE8C8, Delete=0xE74D, Edit=0xE70F, Location=0xE707,
+        Night=0xE708, Play=0xE768, Refresh=0xE72C, Save=0xE74E, Settings=0xE713, Update=0xE895,
+        Equalizer=0xE9E9, Game=0xE7FC, Keyboard=0xE765, List=0xE8FD, Monitor=0xE7F4,
+        Package=0xE7B8, Search=0xE721
+    }
     public class DialogButton : Button {
         public bool Primary;
         public int StepGlyph;
+        readonly ButtonIcon icon;
         bool hovering,pressed;
-        public DialogButton() { SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer,true); }
+        public DialogButton() : this(ButtonIcon.None) { }
+        internal DialogButton(ButtonIcon icon) {
+            this.icon=icon;
+            SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer,true);
+        }
         protected override void OnMouseEnter(EventArgs e) { hovering=true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hovering=false; pressed=false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnMouseDown(MouseEventArgs e) { pressed=true; Invalidate(); base.OnMouseDown(e); }
         protected override void OnMouseUp(MouseEventArgs e) { pressed=false; Invalidate(); base.OnMouseUp(e); }
         protected override void OnPaint(PaintEventArgs e) {
-            if(SystemInformation.HighContrast) { base.OnPaint(e); return; }
-            e.Graphics.Clear(Parent==null?DialogTheme.Background:Parent.BackColor); e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-            Color fill=Primary?DialogTheme.Accent:DialogTheme.Surface;
-            if(!Enabled) fill=DialogTheme.Surface;
-            else if(!Primary || AccessibleRole!=AccessibleRole.PageTab) {
-                if(pressed) fill=ControlPaint.Dark(fill,.12f); else if(hovering) fill=ControlPaint.Light(fill,.12f);
+            bool tab=AccessibleRole==AccessibleRole.PageTab, contrast=SystemInformation.HighContrast;
+            Color foreground;
+            if(tab) foreground=DrawTab(e.Graphics,contrast);
+            else if(contrast) {
+                if(icon==ButtonIcon.None) { base.OnPaint(e); return; }
+                ControlPaint.DrawButton(e.Graphics,ClientRectangle,!Enabled?ButtonState.Inactive:pressed?ButtonState.Pushed:ButtonState.Normal);
+                foreground=Enabled?SystemColors.ControlText:SystemColors.GrayText;
+            } else {
+                e.Graphics.Clear(Parent==null?DialogTheme.Background:Parent.BackColor); e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                Color fill=Primary?DialogTheme.Accent:DialogTheme.Surface;
+                if(!Enabled) fill=DialogTheme.Surface;
+                else {
+                    if(pressed) fill=ControlPaint.Dark(fill,.12f); else if(hovering) fill=ControlPaint.Light(fill,.12f);
+                }
+                using(var path=DialogTheme.ControlOutline(ClientSize,Font))
+                using(var brush=new SolidBrush(fill)) using(var pen=new Pen(Focused?DialogTheme.Accent:DialogTheme.Border)) {
+                    e.Graphics.FillPath(brush,path); if(!Primary || Focused) e.Graphics.DrawPath(pen,path);
+                }
+                foreground=!Enabled?DialogTheme.Muted:Primary?DialogTheme.Background:DialogTheme.Text;
             }
-            using(var path=DialogTheme.ControlOutline(ClientSize,Font))
-            using(var brush=new SolidBrush(fill)) using(var pen=new Pen(Focused?DialogTheme.Accent:DialogTheme.Border)) {
-                e.Graphics.FillPath(brush,path); if(!Primary || Focused) e.Graphics.DrawPath(pen,path);
-            }
-            Color foreground=!Enabled?DialogTheme.Muted:Primary?DialogTheme.Background:DialogTheme.Text;
             if(StepGlyph!=0) {
                 // Center the symbol on the painted button, without font bearings
                 // or baseline spacing shifting the visible + / - strokes.
@@ -874,9 +952,51 @@ namespace LocalHdrMenu {
                     e.Graphics.DrawLine(pen,x-arm,y,x+arm,y);
                     if(StepGlyph>0) e.Graphics.DrawLine(pen,x,y-arm,x,y+arm);
                 }
-            } else TextRenderer.DrawText(e.Graphics,Text,Font,ClientRectangle,foreground,
+            } else if(icon!=ButtonIcon.None) DrawIconLabel(e.Graphics,foreground,
+                tab && Primary && Enabled && !contrast?DialogTheme.Accent:foreground);
+            else TextRenderer.DrawText(e.Graphics,Text,Font,ClientRectangle,foreground,
                 TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
             if(Focused && ShowFocusCues) { var rect=ClientRectangle; rect.Inflate(-5,-5); ControlPaint.DrawFocusRectangle(e.Graphics,rect); }
+        }
+        Color DrawTab(Graphics g,bool contrast) {
+            Color page=Parent==null?BackColor:Parent.BackColor;
+            Color fill=contrast?SystemColors.Control:ControlPaint.Dark(page,.16f);
+            if(Primary) fill=page;
+            else if(Enabled && hovering) fill=contrast?SystemColors.ControlLight:DialogTheme.Surface;
+            g.Clear(fill);
+            Color edge=contrast?SystemColors.WindowText:DialogTheme.Border;
+            using(var pen=new Pen(edge)) {
+                g.DrawLine(pen,0,0,0,Height-1);
+                if(Parent==null || Right==Parent.ClientSize.Width) g.DrawLine(pen,Width-1,0,Width-1,Height-1);
+                if(!Primary) {
+                    g.DrawLine(pen,0,0,Width-1,0);
+                    g.DrawLine(pen,0,Height-1,Width-1,Height-1);
+                }
+            }
+            if(Primary) using(var accent=new SolidBrush(contrast?SystemColors.Highlight:DialogTheme.Accent))
+                g.FillRectangle(accent,0,0,Width,Math.Max(2,(int)Math.Round(2*g.DpiY/96f)));
+            if(contrast) return Enabled?SystemColors.ControlText:SystemColors.GrayText;
+            return Enabled && (Primary || hovering)?DialogTheme.Text:DialogTheme.Muted;
+        }
+        void DrawIconLabel(Graphics g,Color color,Color iconColor) {
+            const TextFormatFlags flags=TextFormatFlags.SingleLine|TextFormatFlags.NoPadding|TextFormatFlags.VerticalCenter;
+            var labelFlags=flags|(ShowKeyboardCues?TextFormatFlags.Default:TextFormatFlags.HidePrefix);
+            float iconPoints=Font.SizeInPoints*1.2f;
+            int side=(int)Math.Round(iconPoints*g.DpiX/72f);
+            int gap=(int)Math.Round(side*.4f);
+            int available=Width-side-3*gap;
+            if(available<=0) return;
+            int textWidth=Math.Min(available,TextRenderer.MeasureText(g,Text,Font,Size.Empty,labelFlags).Width);
+            int left=(Width-side-gap-textWidth)/2;
+            if(icon==ButtonIcon.EnableHdr || icon==ButtonIcon.DisableHdr) {
+                TrayMenuRenderer.DrawHdrActionGlyph(g,left,(Height-side)/2f,side,iconColor,icon==ButtonIcon.EnableHdr);
+            } else {
+                using(var iconFont=new Font("Segoe MDL2 Assets",iconPoints))
+                    TextRenderer.DrawText(g,((char)icon).ToString(),iconFont,new Rectangle(left,0,side,Height),iconColor,
+                        flags|TextFormatFlags.HorizontalCenter);
+            }
+            TextRenderer.DrawText(g,Text,Font,new Rectangle(left+side+gap,0,textWidth,Height),color,
+                labelFlags|TextFormatFlags.EndEllipsis);
         }
     }
     public sealed class DialogTabs : Panel {
@@ -928,6 +1048,10 @@ namespace LocalHdrMenu {
                 } catch { cover.Dispose(); throw; }
             }
         }
+        internal sealed class Page : Panel {
+            internal readonly ButtonIcon Icon;
+            internal Page(string text,ButtonIcon icon) { Text=text; Icon=icon; }
+        }
         public sealed class Pages : System.Collections.ObjectModel.Collection<Panel> {
             readonly DialogTabs owner;
             internal Pages(DialogTabs owner) { this.owner=owner; }
@@ -936,6 +1060,7 @@ namespace LocalHdrMenu {
         }
         public readonly Pages TabPages;
         sealed class TabButton : DialogButton {
+            internal TabButton(ButtonIcon icon) : base(icon) { }
             internal void SetSelected(bool selected) {
                 Primary=selected;
                 Cursor=selected?Cursors.Default:Cursors.Hand;
@@ -956,6 +1081,7 @@ namespace LocalHdrMenu {
         internal DialogTabs(bool redrawStrip) {
             this.redrawStrip=redrawStrip;
             TabPages=new Pages(this); AccessibleRole=AccessibleRole.PageTabList;
+            SetStyle(ControlStyles.ResizeRedraw,true);
         }
         // Composite the child windows only while swapping game tabs. Keeping this
         // style on during wheel input also buffers every list repaint at the parent.
@@ -1000,7 +1126,8 @@ namespace LocalHdrMenu {
         }
         void AddPage(Panel page) {
             int index=buttons.Count;
-            var button=new TabButton {Text=page.Text,AccessibleRole=AccessibleRole.PageTab,TabIndex=index};
+            var tab=page as Page;
+            var button=new TabButton(tab==null?ButtonIcon.None:tab.Icon) {Text=page.Text,AccessibleRole=AccessibleRole.PageTab,TabIndex=index};
             button.SetSelected(false);
             button.Click+=delegate { SelectedIndex=index; };
             page.TextChanged+=delegate { button.Text=page.Text; };
@@ -1010,14 +1137,23 @@ namespace LocalHdrMenu {
         }
         void LayoutPages() {
             if(buttons==null || buttons.Count==0) return;
-            float scale=Font.Size/10f; int gap=(int)(8*scale), header=(int)(42*scale), top=(int)(58*scale);
-            int width=(ClientSize.Width-gap*(buttons.Count-1))/buttons.Count;
+            float scale=Font.Size/10f; int header=(int)(42*scale), top=(int)(58*scale);
+            int left=0;
             for(int i=0;i<buttons.Count;i++) {
-                buttons[i].SetBounds(i*(width+gap),0,width,header);
-                TabPages[i].SetBounds(0,top,ClientSize.Width,Math.Max(0,ClientSize.Height-top));
+                int right=ClientSize.Width*(i+1)/buttons.Count;
+                buttons[i].SetBounds(left,0,right-left,header);
+                TabPages[i].SetBounds(1,top,Math.Max(0,ClientSize.Width-2),Math.Max(0,ClientSize.Height-top-1));
+                left=right;
             }
         }
         protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); LayoutPages(); }
+        protected override void OnPaint(PaintEventArgs e) {
+            base.OnPaint(e);
+            if(buttons.Count==0 || ClientSize.Width<2 || ClientSize.Height<=buttons[0].Bottom) return;
+            int top=buttons[0].Bottom-1;
+            using(var edge=new Pen(SystemInformation.HighContrast?SystemColors.WindowText:DialogTheme.Border))
+                e.Graphics.DrawRectangle(edge,0,top,ClientSize.Width-1,ClientSize.Height-top-1);
+        }
         protected override bool ProcessCmdKey(ref Message msg,Keys keyData) {
             if(keyData==(Keys.Control|Keys.Tab) || keyData==(Keys.Control|Keys.Shift|Keys.Tab)) {
                 SelectedIndex=(SelectedIndex+((keyData&Keys.Shift)!=0?TabPages.Count-1:1))%TabPages.Count; buttons[SelectedIndex].Focus(); return true;
@@ -1402,7 +1538,7 @@ namespace LocalHdrMenu {
                 e.Cancel=true;
             }
         }
-        public readonly Button RefreshButton = new DialogButton();
+        public readonly Button RefreshButton = new DialogButton(ButtonIcon.Refresh);
         public readonly ToolStripMenuItem RemoveButton=new ToolStripMenuItem("Remove game");
         public event Action<string[],bool> EnableRequested;
         internal bool AllowToggle=true;
@@ -1410,10 +1546,10 @@ namespace LocalHdrMenu {
             int i=tabs.SelectedIndex;
             return !String.IsNullOrEmpty(SelectedExecutable) && rows[i][lists[i].SelectedIndices[0]].CanRemove;
         } }
-        public readonly Button EditCustomButton = new DialogButton();
-        public readonly Button UpdateCommunityButton = new DialogButton();
+        public readonly Button EditCustomButton = new DialogButton(ButtonIcon.Edit);
+        public readonly Button UpdateCommunityButton = new DialogButton(ButtonIcon.Update);
         public readonly CheckBox UseCommunityApps = new DialogCheckBox { Text="Use community app list" };
-        public readonly Button AddRunningButton = new DialogButton(), AddGameButton = new DialogButton();
+        public readonly Button AddRunningButton = new DialogButton(ButtonIcon.Add), AddGameButton = new DialogButton(ButtonIcon.Add);
         public readonly ToolStripMenuItem EditRuleButton=new ToolStripMenuItem("Game settings"), LaunchButton=new ToolStripMenuItem("Launch with HDR"), ShortcutButton=new ToolStripMenuItem("Create shortcut");
         public string SelectedExecutable { get {
             int index=tabs.SelectedIndex;
@@ -1452,8 +1588,9 @@ namespace LocalHdrMenu {
             Disposed+=delegate {itemMenu.Dispose();};
             tabs.SetBounds(24,142,832,444);
             tabs.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+            var sectionIcons=new[]{ButtonIcon.Search,ButtonIcon.Package,ButtonIcon.Edit};
             for (int i=0;i<sections.Length;i++) {
-                var page=new Panel {Text=sections[i],Padding=new Padding(8,4,8,28)};
+                var page=new DialogTabs.Page(sections[i],sectionIcons[i]) {Padding=new Padding(8,4,8,28)};
                 int section=i;
                 rows[i]=new System.Collections.Generic.List<GameRow>();
                 var list=new GameListView(settingsKey,sections[i]) { Dock=DockStyle.Fill, View=View.Details,
@@ -1819,8 +1956,8 @@ namespace LocalHdrMenu {
         public readonly DialogComboBox Switching=new DialogComboBox();
         public readonly BrightnessTimeInput DayStart=new BrightnessTimeInput(), NightStart=new BrightnessTimeInput();
         public readonly CheckBox Enforce=new DialogCheckBox();
-        public readonly Button Calibrate=new DialogButton(), HdrSettings=new DialogButton(), NightLightSettings=new DialogButton();
-        public readonly Button LocationSettings=new DialogButton(), RefreshLocation=new DialogButton();
+        public readonly Button Calibrate=new DialogButton(ButtonIcon.Calibration), HdrSettings=new DialogButton(ButtonIcon.Settings), NightLightSettings=new DialogButton(ButtonIcon.Night);
+        public readonly Button LocationSettings=new DialogButton(ButtonIcon.Location), RefreshLocation=new DialogButton(ButtonIcon.Refresh);
         public readonly Label LocationStatus=new Label();
         public readonly Label Runtime=new Label();
         public readonly Panel Body=new Panel(), Footer=new Panel();
@@ -1829,7 +1966,7 @@ namespace LocalHdrMenu {
         readonly TableLayoutPanel levelColumn=SettingsColumn(), standaloneRows=SettingsColumn();
         readonly TableLayoutPanel periods=new TableLayoutPanel();
         readonly TableLayoutPanel sliderRows=SettingsColumn();
-        readonly BrightnessCard sliderCard=new BrightnessCard {Size=new Size(552,30),Padding=new Padding(8,0,8,0)};
+        readonly Panel manualSliderRow=new Panel {Size=new Size(552,30),Padding=new Padding(8,0,8,0)};
         readonly BrightnessCard switchingCard;
         readonly Label readoutTitle=new Label();
         readonly System.Windows.Forms.Timer locationTimer=new System.Windows.Forms.Timer();
@@ -1874,7 +2011,7 @@ namespace LocalHdrMenu {
             caption.Controls.AddRange(new Control[]{readoutTitle,Runtime});
             readout.Controls.Add(value,0,0); readout.Controls.Add(caption,1,0);
             Slider.Dock=DockStyle.Fill;
-            sliderCard.Controls.Add(Slider);
+            manualSliderRow.Controls.Add(Slider);
             Slider.Minimum=0; Slider.Maximum=100;
             Slider.TickStyle=TickStyle.None; Slider.LargeChange=10;
             Slider.AccessibleName="SDR content brightness";
@@ -1924,7 +2061,7 @@ namespace LocalHdrMenu {
             Enforce.Text="After brightness is changed elsewhere"; Enforce.SetBounds(0,60,552,30);
             Restore.Anchor=Enforce.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
             behavior.Controls.AddRange(new Control[]{Restore,Enforce});
-            AddSettingsRow(sliderRows,sliderCard);
+            AddSettingsRow(sliderRows,manualSliderRow);
             AddSettingsRow(sliderRows,periods);
             foreach(Control c in new Control[]{readout,sliderRows,Status,behavior}) AddSettingsRow(levelColumn,c);
             sliderRows.Margin=Padding.Empty;
@@ -1942,13 +2079,13 @@ namespace LocalHdrMenu {
             standaloneRows.Padding=new Padding(16,16,16,0);
             foreach(Control c in new Control[]{title,monitor,levelColumn,switching,shortcuts,HdrSettings}) AddSettingsRow(standaloneRows,c);
             Body.Controls.Add(standaloneRows);
-            var close=new DialogButton { Text="Close", Bounds=new Rectangle(462,14,114,36), Anchor=AnchorStyles.Top|AnchorStyles.Right, DialogResult=DialogResult.Cancel };
+            var close=new DialogButton(ButtonIcon.Close) { Text="Close", Bounds=new Rectangle(462,14,114,36), Anchor=AnchorStyles.Top|AnchorStyles.Right, DialogResult=DialogResult.Cancel };
             close.Click += delegate { CloseSettings(); };
             CancelButton=close;
             Status.Tag="muted";
             Footer.Controls.Add(close);
             DialogTheme.Apply(this);
-            foreach(Control card in new Control[]{sliderCard,dayCard,nightCard,switching}) if(!SystemInformation.HighContrast) {
+            foreach(Control card in new Control[]{dayCard,nightCard,switching}) if(!SystemInformation.HighContrast) {
                 card.BackColor=DialogTheme.Surface;
                 foreach(Control child in card.Controls) child.BackColor=child is BrightnessTimeInput?DialogTheme.Background:DialogTheme.Surface;
             }
@@ -2089,11 +2226,11 @@ namespace LocalHdrMenu {
             bool known=SelectedLevel>=1000 && SelectedLevel<=6000;
             bool scheduled=Switching.ValueIndex>0;
             NightLightSettings.Visible=SwitchingMode=="NightLight";
-            sliderCard.Visible=hdrOff || (!scheduled && CanAdjust);
+            manualSliderRow.Visible=hdrOff || (!scheduled && CanAdjust);
             periods.Visible=scheduled && known;
             // Reserve the automatic mode's rows so switching modes doesn't move the controls below.
             int periodsHeight=known ? periods.Height+periods.Margin.Vertical : 0;
-            int trackHeight=sliderCard.Height+sliderCard.Margin.Vertical;
+            int trackHeight=manualSliderRow.Height+manualSliderRow.Margin.Vertical;
             sliderRows.MinimumSize=new Size(0,hdrOff ? trackHeight+periodsHeight : CanAdjust ? periodsHeight : 0);
             Slider.Enabled=CanAdjust && !busy && !scheduled;
             DaySlider.Enabled=NightSlider.Enabled=known && !busy && scheduled;
@@ -2488,25 +2625,46 @@ namespace LocalHdrMenu {
         // One 16-DIP slot and stroke weight for every menu symbol.
         const float GlyphSize = 16f;
         const float GlyphStroke = 1.5f;
+        internal static void DrawHdrActionGlyph(Graphics g,float left,float top,float side,Color color,bool enable) {
+            var saved=g.Save();
+            try {
+                g.TranslateTransform(left,top);
+                g.ScaleTransform(side/GlyphSize,side/GlyphSize);
+                g.SmoothingMode=SmoothingMode.AntiAlias;
+                using(var pen=new Pen(color,GlyphStroke) {StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})
+                using(var path=new GraphicsPath()) {
+                    path.AddEllipse(1,1,14,14);
+                    if(enable) AddCheck(path);
+                    else AddStroke(path,5,8,11,8);
+                    g.DrawPath(pen,path);
+                }
+            } finally { g.Restore(saved); }
+        }
         static void DrawGlyph(Graphics g, ToolStripItem item, int left, Color color) {
             var statusItem = item as TrayStatusItem;
             string decision = statusItem == null ? null : statusItem.AutomationDecision;
             string status = item.Tag as string ?? item.Text;
             bool autoPreference = item.Name == "AutoHdrPreference";
-            if (item.Name == "HdrAction") status = status == "On" || status == "Enable HDR" ? "HDR: Enabled" : "HDR: Disabled";
+            bool hdrAction = item.Name == "HdrAction";
+            if (hdrAction) status = status == "On" || status == "Enable HDR" ? "HDR: Enabled" : "HDR: Disabled";
             else if (autoPreference) status = ((ToolStripMenuItem)item).Checked ? "HDR: Disabled" : "HDR: Enabled";
-            if (!Contrast && (item.Name == "Startup" || item.Name == "Preference") && ((ToolStripMenuItem)item).Checked) color = Color.FromArgb(68,195,149);
+            if (!Contrast && item.Name == "Preference" && ((ToolStripMenuItem)item).Checked) color = Color.FromArgb(68,195,149);
             bool highlighted = item.Enabled && item.Selected;
             Color background = Contrast ? (highlighted ? SystemColors.Highlight : SystemColors.Menu) : (highlighted ? Hover : Surface);
-            if (!Contrast && (item.Name == "HdrStatus" || ((item.Name == "HdrAction" || autoPreference) && item.Enabled))) {
+            if (!Contrast && (item.Name == "HdrStatus" || ((hdrAction || autoPreference) && item.Enabled))) {
                 if (status == "HDR: Disabled") color = Color.FromArgb(227, 190, 44);
                 else if (status == "HDR: Enabled") color = Color.FromArgb(68, 195, 149);
                 else if (status == "HDR: Unavailable") color = Color.FromArgb(235, 126, 126);
             }
+            float scale = g.DpiX / 96f;
+            float top = (float)Math.Round((item.Height - GlyphSize * scale) / 2f);
+            if (hdrAction) {
+                DrawHdrActionGlyph(g,left,top,GlyphSize*scale,color,status=="HDR: Enabled");
+                return;
+            }
             var saved = g.Save();
             try {
-                float scale = g.DpiX / 96f;
-                g.TranslateTransform(left, (float)Math.Round((item.Height - GlyphSize * scale) / 2f));
+                g.TranslateTransform(left, top);
                 g.ScaleTransform(scale, scale);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (var pen = new Pen(color, GlyphStroke))
@@ -2520,13 +2678,6 @@ namespace LocalHdrMenu {
                         g.DrawPath(pen,path);
                         path.Reset();
                         if (item.Name == "DisplaySettings") DrawSettingsGear(g, pen, background);
-                    } else if (item.Name == "SdrBrightness") {
-                        path.AddEllipse(4.5f,4.5f,7,7);
-                        for (int i=0;i<8;i++) {
-                            double angle=i*Math.PI/4;
-                            AddStroke(path,8+(float)Math.Cos(angle)*5.5f,8+(float)Math.Sin(angle)*5.5f,
-                                8+(float)Math.Cos(angle)*7,8+(float)Math.Sin(angle)*7);
-                        }
                     } else if (item.Name == "RefreshDisplays") {
                         AddRefreshSymbol(path);
                     } else if (item.Name == "About") {
@@ -2558,15 +2709,6 @@ namespace LocalHdrMenu {
                         AddStroke(path,5,5,11,5);
                         AddStroke(path,5,8,11,8);
                         AddStroke(path,5,11,9,11);
-                    } else if (item.Name == "Startup") {
-                        path.AddBezier(2,2.5f,6,-1,10,5,14,2);
-                        path.AddLine(14,2,14,10);
-                        path.AddBezier(14,10,10,13,6,7,2,10.5f);
-                        path.CloseFigure();
-                        if (((ToolStripMenuItem)item).Checked) {
-                            using (var brush = new SolidBrush(color)) g.FillPath(brush,path);
-                        }
-                        AddStroke(path,2,10.5f,2,15);
                     } else if (item.Name == "Preference") {
                         path.AddEllipse(1,1,14,14);
                         if (((ToolStripMenuItem)item).Checked) AddCheck(path);
@@ -2599,18 +2741,9 @@ namespace LocalHdrMenu {
                             if (showSymbol) DrawPlayPause(g, scale, background, play);
                             else if (!String.IsNullOrEmpty(decision)) DrawWaitingBadge(g, scale, color, background);
                         }
-                    } else if (item.Name == "HdrAction" || autoPreference) {
+                    } else if (autoPreference) {
                         path.AddEllipse(1,1,14,14);
-                        if (autoPreference) {
-                            DrawPlayPause(g, scale, color, status == "HDR: Enabled");
-                        } else if (status == "HDR: Unavailable") {
-                            AddStroke(path,5.5f,5.5f,10.5f,10.5f);
-                            AddStroke(path,10.5f,5.5f,5.5f,10.5f);
-                        } else if (status == "HDR: Enabled") {
-                            AddCheck(path);
-                        } else if (status == "HDR: Mixed") {
-                            using (var brush = new SolidBrush(color)) g.FillPie(brush,4.5f,4.5f,7,7,-90,180);
-                        } else { AddStroke(path,5,8,11,8); }
+                        DrawPlayPause(g, scale, color, status == "HDR: Enabled");
                     }
                     // A single path keeps shared endpoints and crossings equally weighted.
                     if (path.PointCount > 0) g.DrawPath(pen,path);

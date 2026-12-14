@@ -335,6 +335,24 @@ try {
             $window.Games.FinishRows()
             $window.ShowInTaskbar=$false; $window.StartPosition='Manual'; $window.Location=[Drawing.Point]::new(-30000,-30000)
             $window.Sections.SelectedIndex=1; $window.Show()
+            $window.Size=$window.MinimumSize
+            $startup=$window.Controls.Find('StartWithWindows',$true)[0]
+            $notifications=$window.Controls.Find('ShowNotifications',$true)[0]
+            $close=[Windows.Forms.Control]$window.CancelButton
+            Assert ($notifications -is [Windows.Forms.CheckBox] -and $notifications.Visible -and $notifications.Checked -eq (-not $reopen)) 'Settings must default to showing notifications and restore the saved preference'
+            Assert ($startup.Visible -and $startup.Parent -eq $notifications.Parent -and $startup.Top -eq $notifications.Top -and $startup.Right -le $notifications.Left) 'Start with Windows must sit to the left of Show notifications on the same row'
+            Assert ($notifications.Parent -eq $close.Parent -and $notifications.Right -lt $close.Left -and $window.Games.EditCustomButton.Right -le $startup.Left) 'Settings checkboxes overlap the footer actions at minimum width'
+            foreach($check in $startup,$notifications) {
+                $graphics=$check.CreateGraphics()
+                try {
+                    $labelWidth=[Windows.Forms.TextRenderer]::MeasureText($graphics,$check.Text,$check.Font,[Drawing.Size]::Empty,[Windows.Forms.TextFormatFlags]'VerticalCenter,HidePrefix').Width
+                    $labelInset=[Math]::Floor(32*$check.Font.Size/10)
+                    Assert ($labelWidth+$labelInset -le $check.Width) "Checkbox label is truncated: $($check.Text)"
+                } finally { $graphics.Dispose() }
+            }
+            $click=[Windows.Forms.CheckBox].GetMethod('OnClick',[Reflection.BindingFlags]'Instance,NonPublic')
+            [void]$click.Invoke($notifications,@([EventArgs]::Empty))
+            Assert ([LocalHdrMenu.SettingsForm]::NotificationsEnabled($settingsKey) -eq $reopen) 'Clicking the checkbox must save the preference immediately'
             foreach($i in 0..2) {
                 $tabs.SelectedIndex=$i; [Windows.Forms.Application]::DoEvents()
                 if(-not $reopen) {
@@ -346,5 +364,5 @@ try {
             $window.Close()
         } finally { $window.Dispose() }
     }
-    'PASS: distinct per-tab sort columns, directions and arrows survive closing and reopening Settings.'
+    'PASS: game sort settings and the notifications checkbox survive reopening Settings.'
 } finally { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($subkey,$false) }

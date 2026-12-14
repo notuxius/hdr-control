@@ -11,7 +11,9 @@ $installDir=Join-Path ([IO.Path]::GetTempPath()) ('HdrDesktopTest-'+$id)
 $menuKey='HKCU:\Software\HdrDesktopTest-'+$id
 $owner='HdrSdrMenu.LocalScript.v1'
 $installedLauncher=Join-Path $installDir 'Toggle-HdrSdr.vbs'
-New-Item -ItemType Directory -Path $installDir | Out-Null
+$stateDir = Join-Path $installDir 'state'
+function Get-HdrDataDirectory { return $stateDir }
+New-Item -ItemType Directory -Path $stateDir | Out-Null
 New-Item -Path ($menuKey+'\command') -Force | Out-Null
 Set-ItemProperty -LiteralPath $menuKey -Name Owner -Value $owner
 function Display($supported,$enabled) { [pscustomobject]@{HdrSupported=$supported;HdrEnabled=$enabled} }
@@ -26,8 +28,8 @@ try {
     )) {
         Sync-HdrMenu $case.Displays
         $entry=Get-ItemProperty -LiteralPath $menuKey
-        if ([IO.File]::ReadAllText((Join-Path $installDir 'MenuLabel.txt')) -ne $case.Label) { throw 'Nilesoft label mismatch' }
-        if ([IO.File]::ReadAllText((Join-Path $installDir 'MenuIcon.txt')) -ne $case.Icon) { throw 'Nilesoft icon mismatch' }
+        if ([IO.File]::ReadAllText((Join-Path $stateDir 'MenuLabel.txt')) -ne $case.Label) { throw 'Nilesoft label mismatch' }
+        if ([IO.File]::ReadAllText((Join-Path $stateDir 'MenuIcon.txt')) -ne $case.Icon) { throw 'Nilesoft icon mismatch' }
         if ($entry.Icon -ne (Join-Path $installDir $case.Icon)) { throw 'Native icon mismatch' }
         if (($null -ne $entry.LegacyDisable) -ne $case.Hidden) { throw 'Native visibility mismatch' }
         if (-not $case.Hidden -and $entry.MUIVerb -ne $case.Label) { throw 'Native label mismatch' }
@@ -35,6 +37,7 @@ try {
     'PASS: desktop labels and icons for off, on, mixed, unavailable, no displays, and recovery.'
 } finally {
     Remove-Item -LiteralPath $menuKey -Recurse
-    foreach ($name in @('MenuLabel.txt','MenuIcon.txt')) { Remove-Item -LiteralPath (Join-Path $installDir $name) -ErrorAction SilentlyContinue }
+    foreach ($name in @('MenuLabel.txt','MenuIcon.txt')) { Remove-Item -LiteralPath (Join-Path $stateDir $name) -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $stateDir
     Remove-Item -LiteralPath $installDir
 }

@@ -7,9 +7,10 @@ $installedScript = Join-Path $repo 'HdrSdrMenu.ps1'
 $script:realStartHdrChange = ${function:Start-HdrChange}
 $script:realShowHdrControls = ${function:Show-HdrControls}
 $script:realShowHdrSettings = ${function:Show-HdrSettingsMenu}
+$script:realShowHdrAppSettings = ${function:Show-HdrAppSettings}
 $script:realStartAppUpdate = ${function:Start-HdrAppUpdate}
 $script:realUpdateCheck = ${function:Start-HdrUpdateCheck}
-Add-Type @'
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
 namespace LocalHdrMenu {
     public static class DisplayApi {
         public static object[] Displays;
@@ -17,6 +18,18 @@ namespace LocalHdrMenu {
         public static object[] Read() {
             if (Fail) throw new System.Exception("Display temporarily disconnected");
             return Displays;
+        }
+    }
+    public static class SettingsProbe {
+        public static bool? StartupChecked(System.IntPtr handle, bool click) {
+            var form = System.Windows.Forms.Control.FromHandle(handle);
+            return (bool?)form.Invoke(new System.Func<bool?>(delegate {
+                var check = (System.Windows.Forms.CheckBox)form.Controls.Find("StartWithWindows",true)[0];
+                if (!check.Visible || !check.Enabled) return null;
+                if (click) typeof(System.Windows.Forms.CheckBox).GetMethod("OnClick",
+                    System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(check,new object[]{System.EventArgs.Empty});
+                return check.Checked;
+            }));
         }
     }
 }
@@ -39,6 +52,15 @@ function Show-HdrNotification($Message,[switch]$OpenAbout,[string]$InstallVersio
 $script:messageResponse = [Windows.Forms.DialogResult]::No
 $script:testStartup = $true
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+function Wait-StartupCheck($Window, [bool]$Checked) {
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        [Windows.Forms.Application]::DoEvents()
+        if ($Window.Handle -ne [IntPtr]::Zero -and [LocalHdrMenu.SettingsProbe]::StartupChecked($Window.Handle,$false) -eq $Checked) { return }
+        Start-Sleep -Milliseconds 20
+    } while ($watch.ElapsedMilliseconds -lt 3000 -and -not $Window.IsDisposed)
+    throw "Settings should show Start with Windows checked=$Checked. $($Window.Error)"
+}
 function Display([string]$Name, [bool]$Supported, [bool]$Enabled) {
     [pscustomobject]@{Name=$Name;HdrSupported=$Supported;HdrEnabled=$Enabled;DisplayId=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Name))}
 }
@@ -54,21 +76,30 @@ try {
     Assert ($null -ne $script:hdrTray.ShowMenuMethod) 'Native tray popup method unavailable'
     Assert ($null -eq $script:hdrTray.Icon.ContextMenuStrip) 'Automatic right-click opening must stay disabled'
     Assert (-not $script:hdrTray.Automatic.Checked -and $script:hdrTray.Automatic.Text -eq 'Enable auto-switching') 'A disabled preference must offer to enable automatic HDR switching'
-    Assert (($script:hdrTray.Menu.Items | Where-Object {$_ -is [Windows.Forms.ToolStripMenuItem] -and $_ -isnot [LocalHdrMenu.TrayStatusItem]} | ForEach-Object Text) -join '|' -eq 'Settings...|Start with Windows|About|Exit') 'Right-click menu contains wrong items'
-    Assert ($script:hdrTray.Menu.Items.Count -eq 6 -and $script:hdrTray.Menu.Items[1] -is [Windows.Forms.ToolStripSeparator] -and $script:hdrTray.Menu.Items[4] -is [Windows.Forms.ToolStripSeparator]) 'Right-click menu groups are incorrect'
-    Assert ($script:hdrTray.Menu.Items[0] -eq $script:hdrTray.AppSettings -and $script:hdrTray.AppSettings.Enabled) 'Settings command must be first in the right-click menu'
+    Assert ($script:hdrTray.Menu.Items.Count -eq 4 -and $script:hdrTray.Menu.Items[2] -is [Windows.Forms.ToolStripSeparator]) 'Only Exit should be separated in the right-click menu'
+    Assert ($script:hdrTray.Menu.Items[0] -eq $script:hdrTray.AppSettings -and $script:hdrTray.AppSettings.Enabled -and -not $script:hdrTray.AppSettings.Font.Bold) 'Settings must be first, enabled, and regular weight in the right-click menu'
+    Assert (($script:hdrTray.Menu.Items | Where-Object {$_ -is [Windows.Forms.ToolStripMenuItem]} | ForEach-Object Text) -join '|' -eq 'Settings|About|Exit') 'Right-click menu contains wrong items'
     Assert ($script:hdrTray.Status -is [LocalHdrMenu.TrayStatusItem] -and -not $script:hdrTray.Status.Enabled -and -not $script:hdrTray.Status.CanSelect) 'Combined status must be informational'
     $script:appSettingsOpened=0
     $script:hdrTray.AppSettings.PerformClick()
     Assert ($script:appSettingsOpened -eq 1) 'Settings command must open the shared settings window'
-    Assert ($script:hdrTray.Startup.Checked) 'Startup should reflect the stored preference'
-    $script:hdrTray.Startup.PerformClick()
-    Assert (-not $script:testStartup -and -not $script:hdrTray.Startup.Checked) 'Startup toggle should save disabled without exiting the tray'
-    Assert ($script:lastNotification -match 'no longer start with Windows') 'Disabling startup must notify'
-    $script:lastNotification=$null
-    $script:hdrTray.Startup.PerformClick()
-    Assert ($script:testStartup -and $script:hdrTray.Startup.Checked) 'Startup toggle should save enabled'
-    Assert ($null -eq $script:lastNotification) 'Successful startup registration should leave the notification to Windows'
+    & $script:realShowHdrAppSettings
+    $settings=$script:hdrTray.SettingsWindow
+    try {
+        Wait-StartupCheck $settings $true
+        [void][LocalHdrMenu.SettingsProbe]::StartupChecked($settings.Handle,$true)
+        Wait-StartupCheck $settings $false
+        Assert (-not $script:testStartup) 'Startup toggle should save disabled without exiting the tray'
+        Assert ($script:lastNotification -match 'no longer start with Windows') 'Disabling startup must notify'
+        $script:lastNotification=$null
+        [void][LocalHdrMenu.SettingsProbe]::StartupChecked($settings.Handle,$true)
+        Wait-StartupCheck $settings $true
+        Assert $script:testStartup 'Startup toggle should save enabled'
+        Assert ($null -eq $script:lastNotification) 'Successful startup registration should leave the notification to Windows'
+    } finally {
+        $settings.Dispose()
+        $script:hdrTray.SettingsWindow=$null
+    }
     $about=$script:hdrTray.AboutWindow
     Assert ($about.Controls.Find('LastUpdateCheck',$true)[0].Text -eq ('Last checked: '+$savedLastCheck.ToLocalTime().ToString('g'))) 'About must restore the last successful update check across restarts'
     $clickUpdate=[EventHandler]{ $this.CheckUpdates.PerformClick(); $this.AcceptButton.PerformClick() }
@@ -141,6 +172,14 @@ try {
     Assert ($script:offeredVersion -eq '1.1.0') 'Install update must use the offered version'
     $script:hdrNotifier=New-Object PSObject
     $script:hdrNotifier | Add-Member ScriptMethod Show { param($toast) $script:toastXml=[xml]$toast.Content.GetXml() }
+    [Microsoft.Win32.Registry]::SetValue($script:hdrUpdateSettingsKey,'ShowNotifications',0)
+    & $script:sendRealNotification 'Muted' -InstallVersion '1.1.0'
+    Assert ($null -eq $script:toastXml -and -not [Microsoft.Win32.Registry]::GetValue($script:hdrUpdateSettingsKey,'UpdateOffer','')) 'Muted notifications must stop before creating a toast or an offer'
+    & $script:sendRealNotification 'Add running game' -RunningGamePrompt
+    Assert ($script:hdrRunningGameToast.Tag -eq 'running-game' -and
+        $script:toastXml.SelectSingleNode('//text[last()]').InnerText -eq "Left-click the game's window to select it. Right-click anywhere or press Esc to cancel.") 'The picker must provide click instructions even when background notifications are muted'
+    $script:hdrRunningGameToast = $null
+    Remove-ItemProperty -LiteralPath ('Registry::'+$script:hdrUpdateSettingsKey) -Name ShowNotifications
     & $script:sendRealNotification 'Test update available' -InstallVersion '1.1.0'
     Assert ($script:toastXml.toast.activationType -eq 'protocol' -and $script:toastXml.toast.launch -cmatch '^notuxius-hdr-control:install/([a-f0-9]{32})$') 'Update toast must launch its install link'
     $id=$Matches[1]
@@ -195,6 +234,7 @@ try {
     Assert ($script:hdrTray.ControlsMenu.Items.Contains($script:hdrTray.Displays)) 'Displays missing from left-click menu'
     Assert ($script:hdrTray.ControlsMenu.Items.Contains($script:hdrTray.Command)) 'HDR action missing from left-click menu'
     Assert ($script:hdrTray.ControlsMenu.Items.Contains($script:hdrTray.Refresh)) 'Refresh displays missing from left-click menu'
+    Assert ($script:hdrTray.ControlsMenu.Items.Text -notcontains 'SDR brightness...') 'Left-click menu should omit the SDR brightness shortcut'
     $mouseClick = [Windows.Forms.NotifyIcon].GetMethod('OnMouseClick',[Reflection.BindingFlags]'Instance,NonPublic')
     $mouseUp = [Windows.Forms.NotifyIcon].GetMethod('OnMouseUp',[Reflection.BindingFlags]'Instance,NonPublic')
     $script:controlsOpened=0
@@ -241,6 +281,7 @@ try {
     Assert ($script:hdrTray.Command.Text -eq 'Enable HDR') 'SDR command incorrect'
     $script:hdrTray.Command.PerformClick()
     Assert ($script:requestedAction -eq 'On') 'Enable did not request On'
+    Assert (-not $script:hdrTray.Menu.Items.ContainsKey('HdrAction')) 'The right-click tray menu must omit Enable HDR'
     [LocalHdrMenu.DisplayApi]::Displays = @((Display 'Primary' $true $true))
     Update-HdrTray
     Assert ($script:hdrTray.Status.Text -eq ('HDR: Enabled' + $separator + 'Paused')) 'HDR status incorrect'
@@ -267,6 +308,7 @@ try {
     $script:hdrTray.Automation.Displays.Clear()
     $script:hdrTray.Command.PerformClick()
     Assert ($script:requestedAction -eq 'Off') 'Disable did not request Off'
+    Assert (-not $script:hdrTray.Menu.Items.ContainsKey('HdrAction')) 'The right-click tray menu must omit Disable HDR'
     [LocalHdrMenu.DisplayApi]::Displays = @((Display 'Primary' $true $true),(Display 'Secondary' $true $false))
     Update-HdrTray
     Assert ($script:hdrTray.Status.Text -eq ('HDR: Mixed' + $separator + 'Paused')) 'Mixed status incorrect'
@@ -275,28 +317,26 @@ try {
     Assert ($script:hdrTray.Icon.Icon.Handle -eq $script:hdrTray.EnabledIcon.Handle) 'Mixed state should show HDR is enabled on a display'
     Assert ($script:hdrTray.Command.Tag -eq 'On') 'Mixed state should enable all'
     Assert ($script:hdrTray.Command.Text -eq 'Enable HDR on all displays') 'Global action must clearly identify its scope'
-    Assert ($script:hdrTray.Displays.DropDownItems.Count -eq 9) 'Per-display groups missing'
     $rows = $script:hdrTray.Displays.DropDownItems
-    Assert ($rows[0].Text -eq 'Primary' -and $rows[1].Text -eq 'HDR: Enabled' -and $rows[5].Text -eq 'Secondary' -and $rows[6].Text -eq 'HDR: Disabled') 'Display names must appear above their own HDR status'
-    Assert ($rows[4] -is [Windows.Forms.ToolStripSeparator]) 'Display groups need a divider'
-    foreach ($row in @($rows[0],$rows[1],$rows[5],$rows[6])) {
+    Assert ($rows.Count -eq 7) 'Display groups should include only names, statuses, HDR actions, and a divider'
+    Assert ($rows[0].Text -eq 'Primary' -and $rows[1].Text -eq 'HDR: Enabled' -and $rows[4].Text -eq 'Secondary' -and $rows[5].Text -eq 'HDR: Disabled') 'Display names must appear above their own HDR status'
+    Assert ($rows[3] -is [Windows.Forms.ToolStripSeparator]) 'Display groups need a divider'
+    foreach ($row in @($rows[0],$rows[1],$rows[4],$rows[5])) {
         Assert (-not $row.Enabled -and -not $row.CanSelect) 'Display details must not highlight on hover'
     }
-    Assert ($rows[2].Text -eq 'Disable HDR' -and $rows[7].Text -eq 'Enable HDR') 'Each display must offer its own action'
-    Assert ($rows[3].Name -eq 'SdrBrightness' -and $rows[8].Name -eq 'SdrBrightness') 'Each capable display needs brightness controls'
-    Assert ($rows[3].Tag -ceq [LocalHdrMenu.DisplayApi]::Displays[0].DisplayId -and $rows[8].Tag -ceq [LocalHdrMenu.DisplayApi]::Displays[1].DisplayId) 'Brightness entries must target their own monitors'
+    Assert ($rows[2].Text -eq 'Disable HDR' -and $rows[6].Text -eq 'Enable HDR') 'Each display must offer its own action'
     $rows[2].PerformClick()
     Assert ($script:requestedAction -eq 'Off' -and $script:requestedDisplayId -ceq [LocalHdrMenu.DisplayApi]::Displays[0].DisplayId) 'Primary action targeted the wrong display'
-    $rows[7].PerformClick()
+    $rows[6].PerformClick()
     Assert ($script:requestedAction -eq 'On' -and $script:requestedDisplayId -ceq [LocalHdrMenu.DisplayApi]::Displays[1].DisplayId) 'Secondary action targeted the wrong display'
     $script:hdrTray.Command.PerformClick()
     Assert ([string]::IsNullOrEmpty($script:requestedDisplayId)) 'Global action inherited a monitor target'
     $script:hdrTray.Pending = [pscustomobject]@{HasExited=$false}
     Set-HdrTrayState (Get-HdrTrayState ([LocalHdrMenu.DisplayApi]::Displays))
-    Assert (-not $rows[2].Enabled -and -not $rows[7].Enabled -and -not $rows[3].Enabled -and -not $rows[8].Enabled) 'Per-monitor commands must disable while a change is pending'
+    Assert (-not $rows[2].Enabled -and -not $rows[6].Enabled) 'Per-monitor commands must disable while a change is pending'
     $script:hdrTray.Pending = $null
     Set-HdrTrayState (Get-HdrTrayState ([LocalHdrMenu.DisplayApi]::Displays))
-    Assert ($rows[2].Enabled -and $rows[7].Enabled -and $rows[3].Enabled -and $rows[8].Enabled) 'Unchanged display state must restore commands after a change'
+    Assert ($rows[2].Enabled -and $rows[6].Enabled) 'Unchanged display state must restore commands after a change'
     $script:hdrTray.UpdateProcess = [pscustomobject]@{HasExited=$false}
     Set-HdrTrayState (Get-HdrTrayState ([LocalHdrMenu.DisplayApi]::Displays))
     Assert (-not $rows[2].Enabled -and -not $rows[6].Enabled) 'Per-monitor commands must disable during updates'

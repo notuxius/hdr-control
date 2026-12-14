@@ -1,6 +1,6 @@
 ﻿# Uses only Windows PowerShell and Windows display APIs. No downloads.
 param(
-    [ValidateSet('Status','Toggle','On','Off','Sync','Watch','Brightness','Launch')]
+    [ValidateSet('Status','Toggle','On','Off','Sync','Watch','Brightness','Launch','ColorProfileSettings')]
     [string]$Action = 'Status',
     [ValidatePattern('^[A-Za-z0-9+/=]+$')]
     [string]$DisplayId,
@@ -10,6 +10,7 @@ param(
     [switch]$FromHelper,
     [switch]$OpenAbout,
     [switch]$UpdateComplete,
+    [ValidatePattern('^[a-f0-9]{32}$')][string]$SetupReady,
     [ValidatePattern('^[a-f0-9]{32}$')][string]$InstallOffer,
     [switch]$ShowError
 )
@@ -36,11 +37,12 @@ function Sync-HdrMenu($Displays) {
         'MenuIcon.txt' = $iconName
         'MenuLabel.txt' = $(if ($unavailable) { 'HDR: Unavailable' } else { $label })
     }
+    $dataDirectory = Get-HdrDataDirectory
     foreach ($name in $stateFiles.Keys) {
-        $stateFile = Join-Path $installDir $name
+        $stateFile = Join-Path $dataDirectory $name
         $stateLabel = $stateFiles[$name]
         if ([IO.File]::Exists($stateFile) -and [IO.File]::ReadAllText($stateFile) -eq $stateLabel) { continue }
-        $pendingFile = Join-Path $installDir ('MenuLabel.' + [guid]::NewGuid().ToString('N') + '.tmp')
+        $pendingFile = Join-Path $dataDirectory ('MenuLabel.' + [guid]::NewGuid().ToString('N') + '.tmp')
         [IO.File]::WriteAllText($pendingFile, $stateLabel, [Text.Encoding]::ASCII)
         try {
             if ([IO.File]::Exists($stateFile)) { [IO.File]::Replace($pendingFile, $stateFile, ($pendingFile + '.previous')) }
@@ -140,6 +142,57 @@ function Invoke-HdrBrightness([string]$DisplayId, [uint32]$Level) {
     throw 'Windows did not confirm the requested SDR brightness.'
 }
 
+function Wait-HdrColorSettingsElement([string]$Id) {
+    $automation = [Windows.Automation.AutomationElement]
+    $frame = [Windows.Automation.PropertyCondition]::new($automation::ClassNameProperty, 'ApplicationFrameWindow')
+    $element = [Windows.Automation.PropertyCondition]::new($automation::AutomationIdProperty, $Id)
+    $deadline = [DateTime]::UtcNow.AddSeconds(6)
+    do {
+        foreach ($window in $automation::RootElement.FindAll('Children', $frame)) {
+            try {
+                $match = $window.FindFirst('Descendants', $element)
+                if ($match) { return $match }
+            } catch [Windows.Automation.ElementNotAvailableException] { }
+        }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+}
+
+function Open-HdrDisplayColorProfiles($Displays, [string]$DisplayId) {
+    $display = $Displays | Where-Object DisplayId -CEQ $DisplayId | Select-Object -First 1
+    if (-not $display) { throw 'The selected display is no longer connected.' }
+
+    # Windows has no public link to the Color profile subpage. Use its accessibility controls.
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    Start-Process 'ms-settings:display'
+    $card = Wait-HdrColorSettingsElement 'SystemSettings_Display_ColorProfileSetting_EntityItem'
+    if (-not $card) {
+        Start-Process -FilePath (Join-Path $env:windir 'System32\colorcpl.exe')
+        return
+    }
+    $buttonId = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, 'EntityItemButton')
+    $button = $card.FindFirst('Descendants', $buttonId)
+    if ($button) { $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
+
+    $picker = Wait-HdrColorSettingsElement 'SystemSettings_Display_ColorProfileSettingsTargetSelection_ComboBox'
+    if (-not $picker -or @($Displays | Where-Object Name -EQ $display.Name).Count -ne 1) { return }
+    $namePattern = '^(?:[^:]+:\s*)?' + [regex]::Escape($display.Name) + '$'
+    $selected = $picker.GetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()
+    if ($selected.Current.Name -match $namePattern) { return }
+
+    $items = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem)
+    $dropdown = $picker.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $dropdown.Expand()
+    try {
+        $choices = @($picker.FindAll('Descendants', $items) | Where-Object { $_.Current.Name -match $namePattern })
+        if ($choices.Count -eq 1) {
+            $choices[0].GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        }
+    } finally {
+        if ($dropdown.Current.ExpandCollapseState -eq 'Expanded') { $dropdown.Collapse() }
+    }
+}
+
 function Initialize-HdrDisplayApi {
     # Layouts and constants follow Microsoft's Windows SDK wingdi.h:
     # https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/wingdi.h
@@ -152,8 +205,9 @@ using System.Runtime.InteropServices;
 
 namespace LocalHdrMenu {
     [StructLayout(LayoutKind.Sequential)] public struct Luid { public uint Low; public int High; }
-    // QueryDisplayConfig fills the full structures; only target identity is read.
+    // QueryDisplayConfig fills the full structures; only the source and target IDs are read.
     [StructLayout(LayoutKind.Explicit, Size=72)] public struct PathInfo {
+        [FieldOffset(8)] public uint Source;
         [FieldOffset(20)] public Luid Adapter;
         [FieldOffset(28)] public uint Target;
     }
@@ -193,8 +247,9 @@ namespace LocalHdrMenu {
         public bool HdrEnabled { get; set; }
         public bool HdrActive { get; set; }
         public string Api { get; set; }
+        public string HdrColorProfile { get { return HdrEnabled ? DisplayApi.ReadHdrColorProfile(Adapter,Source) : null; } }
         internal Luid Adapter;
-        internal uint Id;
+        internal uint Id, Source;
         internal bool Modern;
         internal string Key { get { return Adapter.High + ":" + Adapter.Low + ":" + Id; } }
     }
@@ -207,6 +262,10 @@ namespace LocalHdrMenu {
         [DllImport("user32.dll", EntryPoint="DisplayConfigSetDeviceInfo")] static extern int SetState(ref SetColor info);
         [DllImport("user32.dll", EntryPoint="DisplayConfigGetDeviceInfo")] static extern int GetSdrLevel(ref SdrLevel info);
         [DllImport("user32.dll", EntryPoint="DisplayConfigSetDeviceInfo")] static extern int SetSdrLevelNative(ref SetSdrLevel info);
+        [DllImport("mscms.dll")] static extern int ColorProfileGetDisplayUserScope(Luid adapter, uint source, out uint scope);
+        [DllImport("mscms.dll")] static extern int ColorProfileGetDisplayDefault(uint scope, Luid adapter, uint source,
+            uint profileType, uint profileSubType, out IntPtr name);
+        [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
         static Header MakeHeader(uint type, Type structure, Luid adapter, uint id) {
             return new Header { Type=type, Size=(uint)Marshal.SizeOf(structure), Adapter=adapter, Id=id };
         }
@@ -226,7 +285,7 @@ namespace LocalHdrMenu {
                 var seen = new HashSet<string>();
                 for (int i=0; i<pc; i++) {
                     PathInfo p = paths[i];
-                    var d = new Display { Adapter=p.Adapter, Id=p.Target };
+                    var d = new Display { Adapter=p.Adapter, Id=p.Target, Source=p.Source };
                     if (!seen.Add(d.Key)) continue;
                     var name = new TargetName { Header=MakeHeader(2,typeof(TargetName),p.Adapter,p.Target) };
                     d.Name = GetName(ref name)==0 && !String.IsNullOrEmpty(name.FriendlyName) ? name.FriendlyName : "Display " + p.Target;
@@ -261,6 +320,21 @@ namespace LocalHdrMenu {
             }
             throw new Exception("Display configuration kept changing. Please try again.");
         }
+        internal static string ReadHdrColorProfile(Luid adapter, uint source) {
+            const uint IccProfile=0, ExtendedDisplayColorMode=8;
+            IntPtr name=IntPtr.Zero;
+            try {
+                uint scope;
+                if (ColorProfileGetDisplayUserScope(adapter,source,out scope)!=0 ||
+                    ColorProfileGetDisplayDefault(scope,adapter,source,IccProfile,ExtendedDisplayColorMode,out name)!=0)
+                    return null;
+                return System.IO.Path.GetFileNameWithoutExtension(Marshal.PtrToStringUni(name));
+            } catch (EntryPointNotFoundException) {
+                return null;
+            } finally {
+                if (name!=IntPtr.Zero) LocalFree(name);
+            }
+        }
         public static void Set(Display display, bool enabled) {
             if (!display.HdrSupported) throw new Exception("HDR is not supported on " + display.Name);
             var state = new SetColor {
@@ -288,10 +362,12 @@ namespace LocalHdrMenu {
 }
 
 $changeMutex=$null
+. (Join-Path $PSScriptRoot 'HdrStartup.ps1')
 $ownsChangeMutex=$false
 try {
-    if ($DisplayId -and $Action -notin @('On','Off','Toggle','Brightness')) { throw '-DisplayId requires On, Off, Toggle, or Brightness.' }
+    if ($DisplayId -and $Action -notin @('On','Off','Toggle','Brightness','ColorProfileSettings')) { throw '-DisplayId requires On, Off, Toggle, Brightness, or ColorProfileSettings.' }
     if ($Action -eq 'Brightness' -and -not $DisplayId) { throw 'Brightness requires a selected display.' }
+    if ($Action -eq 'ColorProfileSettings' -and -not $DisplayId) { throw 'Color profile settings require a selected display.' }
     if ($Action -eq 'Launch') {
         . (Join-Path $installDir 'HdrProfiles.ps1')
         Submit-HdrLaunch $LaunchId
@@ -318,8 +394,8 @@ try {
             if (-not $ownsMutex -and -not $UpdateComplete) { return }
             if ($ownsMutex) { Initialize-HdrDisplayApi }
             . (Join-Path $installDir 'HdrTray.ps1')
-            if ($UpdateComplete) { Show-HdrNotification ("Update complete`nHDR Control "+(Get-HdrInstalledVersion)+" is installed.") }
-            if ($ownsMutex) { Start-HdrTray }
+            if ($ownsMutex) { Start-HdrTray -SetupReady $SetupReady -UpdateComplete:$UpdateComplete }
+            elseif ($UpdateComplete) { Show-HdrNotification ("Update complete`nHDR Control "+(Get-HdrInstalledVersion)+" is installed.") }
         } finally {
             $aboutRequest.Dispose()
             if ($ownsMutex) { $watchMutex.ReleaseMutex() }
@@ -338,6 +414,7 @@ try {
     }
     $displays = @([LocalHdrMenu.DisplayApi]::Read())
     if ($Action -eq 'Status') { $displays; return }
+    if ($Action -eq 'ColorProfileSettings') { Open-HdrDisplayColorProfiles $displays $DisplayId; return }
     if ($Action -eq 'Brightness') { Invoke-HdrBrightness $DisplayId $SdrWhiteLevel; return }
     if ($Action -eq 'Sync') { Sync-HdrMenu $displays; return }
     $after = @(Invoke-HdrChange $Action $displays $DisplayId)

@@ -48,6 +48,26 @@ WelcomeLabel2=This will install [name/ver] for your signed-in Windows account.%n
 Source: "{#SourceRoot}\*"; DestDir: "{tmp}\HdrContextMenu"; Flags: dontcopy noencryption
 
 [Code]
+var
+  SetupProgress: TOutputMarqueeProgressWizardPage;
+
+procedure InitializeWizard;
+begin
+  SetupProgress := CreateOutputMarqueeProgressPage('Installing HDR Control',
+    'Setup is preparing the app for your Windows account.');
+end;
+
+procedure LogWorkerLine(const Line: String; const Error, FirstLine: Boolean);
+begin
+  Log('HDR Control: ' + Line);
+  if not WizardSilent and not Error and
+    ((Pos('Checking ', Line) = 1) or (Pos('Verifying ', Line) = 1) or
+     (Pos('Stopping ', Line) = 1) or (Pos('Replacing ', Line) = 1) or
+     (Pos('Registering ', Line) = 1) or (Pos('Waiting ', Line) = 1) or
+     (Pos('Restoring ', Line) = 1) or (Pos('Refreshing ', Line) = 1)) then
+    SetupProgress.SetText(Line, '');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -58,9 +78,21 @@ begin
   Parameters := '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ExpandConstant('{tmp}\HdrContextMenu\Setup.ps1') + '"';
   if ExpandConstant('{param:NoRestartShell|0}') = '1' then
     Parameters := Parameters + ' -NoRestart';
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters,
-    ExpandConstant('{tmp}\HdrContextMenu'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    Result := 'Windows could not start the HDR Control installer.';
-  if (Result = '') and (ResultCode <> 0) then
-    Result := 'HDR Control could not be installed. Setup returned error ' + IntToStr(ResultCode) + '.';
+  if not WizardSilent then begin
+    SetupProgress.SetText('Starting Windows PowerShell.', '');
+    SetupProgress.Show;
+    SetupProgress.Animate;
+  end;
+  try
+    if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters,
+      ExpandConstant('{tmp}\HdrContextMenu'), SW_HIDE, ewWaitUntilTerminated, ResultCode, @LogWorkerLine) then
+      Result := 'Windows could not start the HDR Control installer. ' + SysErrorMessage(ResultCode)
+    else if ResultCode <> 0 then
+      Result := 'HDR Control could not be installed. Setup returned error ' + IntToStr(ResultCode) + '.';
+  finally
+    if not WizardSilent then
+      SetupProgress.Hide;
+  end;
+  if Result <> '' then
+    Result := Result + #13#10 + 'Setup log: ' + ExpandConstant('{log}');
 end;

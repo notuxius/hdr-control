@@ -13,6 +13,13 @@ function Get-HdrPackageFiles {
         'HdrEnableAction.ico','HdrDisableAction.ico','HdrUnavailableAction.ico','hdr-context-menu.nss')
 }
 
+function Build-HdrLocationReader([string]$Source, [string]$Output) {
+    $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    if (-not [IO.File]::Exists($compiler)) { throw 'The .NET Framework C# compiler is required to build the HDR Control location reader.' }
+    & $compiler /nologo /target:winexe /optimize+ /reference:System.Device.dll "/out:$Output" ("/win32icon:" + (Join-Path $Source 'HdrSdrMenu.ico')) (Join-Path $Source 'HdrLocation.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the HDR Control location reader.' }
+}
+
 function Expand-HdrUpdate([string]$Archive, [string]$Destination, [string]$ExpectedVersion) {
     [void](ConvertTo-HdrVersion $ExpectedVersion)
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -109,70 +116,31 @@ function Restore-HdrCommunityBundle([string]$Source) {
     }
 }
 
-function Start-HdrInstaller([string]$Source) {
-    return Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList (
-        '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -NoRestart' -f (Join-Path $Source 'Setup.ps1')
-    ) -Verb RunAs -WindowStyle Hidden -PassThru -ErrorAction Stop
-}
-
-function Install-HdrUpdate([string]$Source, [string]$Installed, [string]$Backup, [string]$ExpectedVersion) {
-    New-Item -ItemType Directory -Path $Backup -ErrorAction Stop | Out-Null
-    foreach ($name in (@(Get-HdrPackageFiles) + @('LICENSE','package.commit'))) {
-        $file = Join-Path $Installed $name
-        if (Test-Path -LiteralPath $file -PathType Leaf) { Copy-Item -LiteralPath $file -Destination (Join-Path $Backup $name) -ErrorAction Stop }
-    }
+function Install-HdrUpdate([string]$ExpectedVersion,[string]$Installed = $PSScriptRoot) {
+    [void](ConvertTo-HdrVersion $ExpectedVersion)
     $installer = $null
     try {
-        $installer = Start-HdrInstaller $Source
+        $installer = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList (
+            '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -UpdateVersion {1} -NoRestart' -f (Join-Path $installed 'Setup.ps1'),$ExpectedVersion
+        ) -Verb RunAs -WindowStyle Hidden -PassThru -ErrorAction Stop
         $installer.WaitForExit()
         if ($installer.ExitCode -ne 0) { throw 'The installer did not complete.' }
         if ([IO.File]::ReadAllText((Join-Path $Installed 'VERSION')).Trim() -cne $ExpectedVersion) { throw 'Installed version verification failed.' }
-    } catch {
-        if ($null -ne $installer) {
-            $restore = $null
-            try {
-                $restore = Start-HdrInstaller $Backup
-                $restore.WaitForExit()
-                if ($restore.ExitCode -ne 0) { throw 'Recovery installer failed.' }
-            } catch { throw ('Update recovery needs attention. The previous files are saved in: ' + $Backup) }
-            finally { if ($null -ne $restore) { $restore.Dispose() } }
-            throw 'The update failed. Your previous version has been restored.'
-        }
-        throw 'The update was cancelled or could not start. Your current version is unchanged.'
     } finally { if ($null -ne $installer) { $installer.Dispose() } }
 }
 
 if ($FunctionsOnly) { return }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
-$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
-$work = Join-Path $tempRoot ('hdr-update-' + [Guid]::NewGuid().ToString('N'))
-$preserve = $false
 $result = 0
 try {
     [void](ConvertTo-HdrVersion $Version)
-    $installed = Join-Path $env:ProgramData 'HdrSdrMenu'
+    $installed = $PSScriptRoot
     $current = ConvertTo-HdrVersion ([IO.File]::ReadAllText((Join-Path $installed 'VERSION')).Trim())
     if ((ConvertTo-HdrVersion $Version) -le $current) { throw 'This version is already installed or is older than your current version.' }
-    New-Item -ItemType Directory -Path $work | Out-Null
-    $archive = Join-Path $work 'update.zip'
-    Receive-HdrUpdate $Version $archive
-    $source = Join-Path $work 'Package'
-    Expand-HdrUpdate $archive $source $Version
-    $backup = Join-Path $work 'Previous'
-    try { Install-HdrUpdate $source $installed $backup $Version }
-    catch { if ($_.Exception.Message -like 'Update recovery needs attention*') { $preserve = $true }; throw }
+    Install-HdrUpdate $Version
 } catch {
     $result = 1
     [void][Windows.Forms.MessageBox]::Show(('Could not finish the update.' + "`n`n" + $_.Exception.Message),'HDR Control','OK','Warning')
-} finally {
-    # This unique temporary folder is the only recursive cleanup target.
-    if (-not $preserve -and (Test-Path -LiteralPath $work)) {
-        $full = [IO.Path]::GetFullPath($work)
-        if ([IO.Path]::GetDirectoryName($full) -eq $tempRoot -and [IO.Path]::GetFileName($full) -match '^hdr-update-[a-f0-9]{32}$') {
-            $links = @(Get-Item -LiteralPath $full) + @(Get-ChildItem -LiteralPath $full -Recurse -Force)
-            if (-not ($links | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue }
-        }
-    }
 }
 exit $result

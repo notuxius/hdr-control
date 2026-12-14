@@ -40,6 +40,29 @@ public static class DropdownProbe {
                 PtInRegion(region,(rect.Right-rect.Left)/2,(rect.Bottom-rect.Top)/2);
         } finally { DeleteObject(region); }
     }
+    public static bool HasJoinedFrame(IntPtr window,bool above,Color surface) {
+        var list=Popup(window); Rect field,popup;
+        GetWindowRect(window,out field); GetWindowRect(list,out popup);
+        if(popup.Left!=field.Left || popup.Right!=field.Right || (above?popup.Bottom!=field.Top:popup.Top!=field.Bottom))
+            return false;
+        int width=popup.Right-popup.Left,height=popup.Bottom-popup.Top;
+        int popupSeam=above?height-1:0,outerEdge=above?0:height-1;
+        var region=CreateRectRgn(0,0,0,0);
+        try {
+            if(GetWindowRgn(list,region)==0 || !PtInRegion(region,2,popupSeam) || !PtInRegion(region,width-3,popupSeam) ||
+                PtInRegion(region,0,outerEdge) || PtInRegion(region,width-1,outerEdge)) return false;
+        } finally { DeleteObject(region); }
+        using(var fieldImage=Print(window,field))
+        using(var listImage=Print(list,popup)) {
+            int fieldSeam=above?0:fieldImage.Height-1;
+            int color=surface.ToArgb();
+            foreach(int x in new[]{2,width/2,width-3}) {
+                if(fieldImage.GetPixel(x,fieldSeam).ToArgb()!=color || listImage.GetPixel(x,popupSeam).ToArgb()!=color)
+                    return false;
+            }
+            return true;
+        }
+    }
     public static bool ErasesDark(IntPtr window,Color surface) {
         using(var bitmap=new Bitmap(24,24)) {
             using(var graphics=Graphics.FromImage(bitmap)) {
@@ -57,14 +80,20 @@ public static class DropdownProbe {
         SendMessage(list,0x200,IntPtr.Zero,point);
         if(click) { SendMessage(list,0x201,(IntPtr)1,point); SendMessage(list,0x202,IntPtr.Zero,point); }
     }
+    static Bitmap Print(IntPtr window,Rect rect) {
+        var bitmap=new Bitmap(rect.Right-rect.Left,rect.Bottom-rect.Top);
+        try {
+            using(var graphics=Graphics.FromImage(bitmap)) {
+                IntPtr dc=graphics.GetHdc();
+                try { SendMessage(window,0x317,dc,(IntPtr)30); } finally { graphics.ReleaseHdc(dc); }
+            }
+            return bitmap;
+        } catch { bitmap.Dispose(); throw; }
+    }
     public static int CheckedRows(IntPtr window,int height,Color accent,string path) {
         var list=Popup(window);
         Rect rect; GetWindowRect(list,out rect);
-        using(var bitmap=new Bitmap(rect.Right-rect.Left,rect.Bottom-rect.Top)) {
-            using(var graphics=Graphics.FromImage(bitmap)) {
-                IntPtr dc=graphics.GetHdc();
-                try { SendMessage(list,0x317,dc,(IntPtr)30); } finally { graphics.ReleaseHdc(dc); }
-            }
+        using(var bitmap=Print(list,rect)) {
             if(!String.IsNullOrEmpty(path)) bitmap.Save(path,System.Drawing.Imaging.ImageFormat.Png);
             int rows=0;
             for(int y=0;y<bitmap.Height;y++) for(int x=bitmap.Width*3/4;x<bitmap.Width;x++) {
@@ -78,7 +107,31 @@ public static class DropdownProbe {
 [Windows.Forms.Application]::EnableVisualStyles()
 function Assert($condition,$message) { if(-not $condition) { throw $message } }
 if($OutputDirectory) { [void][IO.Directory]::CreateDirectory($OutputDirectory) }
+function Test-JoinedFrame($scale) {
+    $form=[Windows.Forms.Form]::new()
+    try {
+        $form.ShowInTaskbar=$false; $form.StartPosition='Manual'; $form.ClientSize=[Drawing.Size]::new(300,100)
+        $form.BackColor=[LocalHdrMenu.DialogTheme]::Background
+        $combo=[LocalHdrMenu.DialogComboBox]::new()
+        $combo.Font=[Drawing.Font]::new('Segoe UI',[single](10*$scale))
+        $combo.SetBounds(16,8,240,32)
+        $combo.Items.AddRange(@('One','Two','Three','Four','Five','Six'))
+        $combo.SelectedIndex=0
+        $form.Controls.Add($combo)
+        $area=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        foreach($above in @($false,$true,$false)) {
+            $top=if($above) { $area.Bottom-$form.Height-8 } else { $area.Top+8 }
+            $form.Location=[Drawing.Point]::new($area.Left+32,$top)
+            $form.Show()
+            $combo.DroppedDown=$true; [Windows.Forms.Application]::DoEvents()
+            Assert ([DropdownProbe]::HasJoinedFrame($combo.Handle,$above,[LocalHdrMenu.DialogTheme]::Surface)) "Popup frame has a seam at scale $scale (opens upward: $above)"
+            [DropdownProbe]::Key($combo.Handle,27)
+            Assert (-not $combo.DroppedDown -and $combo.SelectedIndex -eq 0) 'Escape did not close the joined popup and keep the selection'
+        }
+    } finally { $form.Dispose() }
+}
 foreach($scale in @(1.0,1.25,1.5,2.0)) {
+    if(-not [Windows.Forms.SystemInformation]::HighContrast) { Test-JoinedFrame $scale }
     $form=[LocalHdrMenu.ShortcutForm]::new()
     try {
         $form.ShowInTaskbar=$false; $form.StartPosition='Manual'; $form.Location=[Drawing.Point]::new(-30000,-30000)
@@ -136,4 +189,4 @@ try {
     $form.RefreshAvailability($true,$false,'')
     Assert ($form.NightLightSettings.Visible -and [LocalHdrMenu.MonitorBrightness]::Capture($form).Mode -eq 'NightLight') 'Hovering changed the displayed or autosaved switching mode'
 } finally { $form.Dispose() }
-'PASS: dark animation buffers, rounded popup frames, hover, checkmarks, scrolling and mouse/keyboard selection at 100-200% scale, and brightness mode during hover.'
+'PASS: joined frames above and below the field, dark animation buffers, hover, checkmarks, scrolling and mouse/keyboard selection at 100-200% scale, and brightness mode during hover.'

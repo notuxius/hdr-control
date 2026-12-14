@@ -39,6 +39,11 @@ jobs:
           $files = @(Get-HdrPackageFiles) + 'LICENSE'
           git -C source archive --format=zip --prefix="hdr-control-$env:RELEASE_TAG/" --output="../$archive" HEAD -- @files
           if ($LASTEXITCODE -ne 0) { throw 'Could not package the update archive.' }
+      - name: Verify the installer and silent bootstrapper
+        shell: powershell
+        run: |
+          $version = (Get-Content source/VERSION -Raw).Trim()
+          ./source/installer/Test-Installer.ps1 -Installer "dist/HDR-Control-$version-Setup.exe" -Version $version
       - name: Publish installer, checksum, and verified update archive
         shell: powershell
         env:

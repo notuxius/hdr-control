@@ -17,8 +17,9 @@ $script:hdrBrightnessHistoryPath = 'HKCU:\Software\HdrContextMenu\SdrBrightness\
 
 $script:hdrUpdateSettingsKey = 'HKEY_CURRENT_USER\Software\HdrContextMenu'
 
-function Show-HdrNotification([string]$Message, [switch]$OpenAbout, [string]$InstallVersion) {
+function Show-HdrNotification([string]$Message, [switch]$OpenAbout, [string]$InstallVersion, [switch]$RunningGamePrompt) {
     try {
+        if (-not $RunningGamePrompt -and -not [LocalHdrMenu.SettingsForm]::NotificationsEnabled($script:hdrUpdateSettingsKey)) { return }
         # NotifyIcon balloons inherit the PowerShell host's sender name.
         # Register and address our own sender in the interactive user's session.
         if ($null -eq $script:hdrNotifier) {
@@ -56,13 +57,33 @@ function Show-HdrNotification([string]$Message, [switch]$OpenAbout, [string]$Ins
             $xml.DocumentElement.SetAttribute('launch',$launch)
         }
         $binding=$xml.GetElementsByTagName('binding').Item(0)
+        if ($RunningGamePrompt) {
+            $Message += "`nLeft-click the game's window to select it. Right-click anywhere or press Esc to cancel."
+        }
         foreach ($line in ($Message -split '\r?\n',2)) {
             $text=$xml.CreateElement('text')
             $text.InnerText=$line
             [void]$binding.AppendChild($text)
         }
-        $script:hdrNotifier.Show([Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime]::new($xml))
+        $toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime]::new($xml)
+        if ($RunningGamePrompt) {
+            $toast.Tag = 'running-game'
+            $toast.Group = 'picker'
+            $toast.ExpirationTime = [DateTimeOffset]::Now.AddMinutes(1)
+            $script:hdrRunningGameToast = $toast
+        }
+        $script:hdrNotifier.Show($toast)
     } catch { Write-HdrDiagnostic 'NOTIFICATION' ($Message + ': ' + $_.Exception.Message) }
+}
+
+function Clear-HdrRunningGamePrompt {
+    if ($null -eq $script:hdrRunningGameToast) { return }
+    try {
+        $script:hdrNotifier.Hide($script:hdrRunningGameToast)
+        $manager = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
+        $manager::History.Remove('running-game','picker','Notuxius.HdrControl')
+    } catch { Write-HdrDiagnostic 'NOTIFICATION' $_.Exception.Message }
+    finally { $script:hdrRunningGameToast = $null }
 }
 
 function Get-HdrBrightnessKey($Display) {
@@ -263,6 +284,7 @@ function Get-HdrBrightnessDisplays($Displays) {
         $item=[LocalHdrMenu.MonitorBrightness]::new()
         $item.DisplayId=$d.DisplayId; $item.PreferenceKey=$key; $item.Name=$d.Name
         $item.HdrOff=-not $d.HdrEnabled
+        $item.HdrColorProfile=$d.HdrColorProfile
         if ($names[[string]$d.Name] -gt 1) { $item.Name='{0} (display {1})' -f $d.Name,($i+1) }
         if ($available) { $item.CurrentLevel=$d.SdrWhiteLevel; $item.Level=$d.SdrWhiteLevel }
         elseif ($null -ne $p) { $item.Level=$p.Level }
@@ -452,8 +474,8 @@ function Switch-HdrAutomaticHdr([switch]$Enable) {
     }
 }
 
-function Get-HdrCustomAppsPath { return Join-Path $PSScriptRoot 'HdrApps.custom.txt' }
-function Get-HdrDetectedAppsPath { return Join-Path $PSScriptRoot 'HdrApps.detected.json' }
+function Get-HdrCustomAppsPath { return Join-Path (Get-HdrDataDirectory) 'HdrApps.custom.txt' }
+function Get-HdrDetectedAppsPath { return Join-Path (Get-HdrDataDirectory) 'HdrApps.detected.json' }
 
 function Read-HdrDetectedApps {
     $path = Get-HdrDetectedAppsPath
@@ -500,7 +522,7 @@ function Write-HdrDetectedApps([hashtable]$Apps) {
     Write-HdrAtomicText (Get-HdrDetectedAppsPath) $text
 }
 
-function Get-HdrCommunityCachePath { return Join-Path $PSScriptRoot 'HdrApps.community.cache.txt' }
+function Get-HdrCommunityCachePath { return Join-Path (Get-HdrDataDirectory) 'HdrApps.community.cache.txt' }
 function Get-HdrCommunityBundlePath { return Join-Path $PSScriptRoot 'HdrApps.community.txt' }
 
 function ConvertFrom-HdrCommunityList([string]$Text) {
@@ -836,20 +858,34 @@ function Update-HdrGameListsPanel {
     } catch { [void](Show-HdrMessage 'The game lists could not be read. Your saved lists have not been changed.') }
 }
 
-function Show-HdrAppSettings([string]$DisplayId) {
+function Show-HdrAppSettings {
     if ($null -eq $script:hdrTray.SettingsWindow -or $script:hdrTray.SettingsWindow.IsDisposed) {
-        $script:hdrTray.SettingsWindow = [LocalHdrMenu.SettingsWindow]::new()
+        $script:hdrTray.SettingsWindow = [LocalHdrMenu.SettingsWindow]::new($script:hdrUpdateSettingsKey)
+        $script:hdrTray.SettingsWindow.SetStartup((Get-HdrStartupEnabled))
         $script:hdrTray.SettingsWindow.SetAutomaticSwitching((Get-HdrAutomationPreference 'AutomaticHdr'))
         $script:hdrTray.SettingsWindow.SetCommunityApps((Get-HdrAutomationPreference 'UseCommunityApps'))
         $script:hdrTray.SettingsWindow.add_CommandRequested({ param($command,$data)
             try {
                 switch ($command) {
                     'LoadGames' { Start-HdrInstalledScan; Update-HdrGameListsPanel }
+                    'SetStartup' { Set-HdrStartupPreference $data }
+                    'RunningGamePrompt' {
+                        if ($data) { Show-HdrNotification $data -RunningGamePrompt }
+                        else { Clear-HdrRunningGamePrompt }
+                    }
                     'EnableAutomatic' {
                         try { Switch-HdrAutomaticHdr -Enable }
                         finally { $script:hdrTray.SettingsWindow.SetAutomaticSwitching((Get-HdrAutomationPreference 'AutomaticHdr')) }
                     }
                     'EnableHdr' { if ($data) { Start-HdrChange 'On' ([string]$data) } }
+                    'DisableHdr' { if ($data) { Start-HdrChange 'Off' ([string]$data) } }
+                    'ColorProfileSettings' {
+                        if ($data -cmatch '^[A-Za-z0-9+/=]+$') {
+                            Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList (
+                                '-NoLogo -NoProfile -NonInteractive -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action ColorProfileSettings -DisplayId "{1}"' -f $installedScript,$data
+                            )
+                        }
+                    }
                     'SaveBrightness' { Save-HdrBrightnessPanel $data }
                     'SetCommunityApps' {
                         try { Set-HdrAutomationPreference 'UseCommunityApps' $data }
@@ -875,7 +911,10 @@ function Show-HdrAppSettings([string]$DisplayId) {
         $script:hdrTray.SettingsWindow.RefreshButton.add_Click({ Start-HdrInstalledScan; Update-HdrGameListsPanel })
         $script:hdrTray.SettingsWindow.UpdateCommunityButton.add_Click({ Start-HdrCommunityUpdate })
         $script:hdrTray.SettingsWindow.EditCustomButton.add_Click({ Edit-HdrCustomApps })
-        $script:hdrTray.SettingsWindow.AddRunningButton.add_Click({ Show-HdrRunningApps })
+        $script:hdrTray.SettingsWindow.add_RunningGameSelected({
+            param($path)
+            [void](Show-HdrGameRule ([IO.Path]::GetFileName($path)) $path)
+        })
         $script:hdrTray.SettingsWindow.AddGameButton.add_Click({ [void](Show-HdrGameRule) })
         $script:hdrTray.SettingsWindow.EditRuleButton.add_Click({
             $exe=$script:hdrTray.SettingsWindow.SelectedExecutable
@@ -911,7 +950,6 @@ function Show-HdrAppSettings([string]$DisplayId) {
     }
     if ($script:hdrTray.DisplayReadError) { Update-HdrBrightnessPanel @() }
     else { Update-HdrBrightnessPanel $script:hdrTray.LastDisplays }
-    if ($DisplayId) { $script:hdrTray.SettingsWindow.SelectDisplay($DisplayId) }
     $script:hdrTray.SettingsWindow.Show()
 }
 
@@ -1006,7 +1044,7 @@ function Set-HdrAvailableUpdate([string]$Version) {
     if ($Version) {
         $script:hdrTray.UpdateAvailable.Text = 'Update available: v' + $Version + '...'
         if (-not $script:hdrTray.Menu.Items.Contains($script:hdrTray.UpdateAvailable)) {
-            $script:hdrTray.Menu.Items.Insert(3,$script:hdrTray.UpdateAvailable)
+            $script:hdrTray.Menu.Items.Insert($script:hdrTray.Menu.Items.IndexOf($script:hdrTray.About),$script:hdrTray.UpdateAvailable)
         }
     } else { $script:hdrTray.Menu.Items.Remove($script:hdrTray.UpdateAvailable) }
     try { [Microsoft.Win32.Registry]::SetValue($script:hdrUpdateSettingsKey,'AvailableUpdateVersion',$Version) }
@@ -1053,8 +1091,6 @@ function Set-HdrTrayState($State) {
     if (-not $showDisplays -or -not $State.Details.Count) { $script:hdrTray.Displays.DropDown.Close() }
     $script:hdrTray.Command.Available = $State.Available
     $script:hdrTray.Automatic.Available = $State.Available
-    $script:hdrTray.Brightness.Available = $State.Details.Count -eq 1 -and $State.Details[0].Available
-    $script:hdrTray.Brightness.Tag = if ($State.Details.Count -eq 1) { $State.Details[0].DisplayId } else { $null }
     $script:hdrTray.CommandSeparator.Available = $State.Available
     $script:hdrTray.ControlsMenu.ResumeLayout($true)
     $details = ConvertTo-Json -InputObject @($State.Details) -Compress
@@ -1087,12 +1123,6 @@ function Set-HdrTrayState($State) {
                         Start-HdrChange $sender.Tag.Action $sender.Tag.DisplayId
                     })
                     [void]$script:hdrTray.Displays.DropDownItems.Add($item)
-                    $brightness = New-Object Windows.Forms.ToolStripMenuItem('SDR brightness...')
-                    $brightness.Name = 'SdrBrightness'
-                    $brightness.Tag = $display.DisplayId
-                    $brightness.Padding = $script:hdrTray.Displays.Padding
-                    $brightness.add_Click({ param($sender, $eventArgs) Show-HdrAppSettings ([string]$sender.Tag) })
-                    [void]$script:hdrTray.Displays.DropDownItems.Add($brightness)
                 }
             }
             $script:hdrTray.DetailsText = $details
@@ -1106,10 +1136,9 @@ function Set-HdrTrayState($State) {
 }
 
 function Set-HdrDisplayCommandsEnabled([bool]$Enabled) {
-    $script:hdrTray.Brightness.Enabled = $Enabled
     $script:hdrTray.Exit.Enabled = $null -eq $script:hdrTray.BrightnessPending -and $null -eq $script:hdrTray.Scene
     foreach ($item in $script:hdrTray.Displays.DropDownItems) {
-        if ($item.Name -in @('HdrAction','SdrBrightness')) { $item.Enabled = $Enabled }
+        if ($item.Name -eq 'HdrAction') { $item.Enabled = $Enabled }
     }
 }
 
@@ -1214,15 +1243,14 @@ function Open-HdrSettings([string]$Uri) {
     catch { Show-HdrNotification 'Windows Settings could not be opened.' }
 }
 
-function Switch-HdrStartup {
+function Set-HdrStartupPreference([bool]$Enabled) {
     try {
-        $enabled=-not (Get-HdrStartupEnabled)
-        Set-HdrStartupEnabled $enabled
-        if (-not $enabled) { Show-HdrNotification 'The app will no longer start with Windows.' }
+        Set-HdrStartupEnabled $Enabled
+        if (-not $Enabled) { Show-HdrNotification 'The app will no longer start with Windows.' }
         elseif (-not (Get-HdrStartupEnabled)) { Show-HdrNotification 'To start with Windows, enable this app in Settings > Apps > Startup.' }
     }
     catch { Show-HdrNotification 'The startup preference could not be saved.' }
-    $script:hdrTray.Startup.Checked = Get-HdrStartupEnabled
+    $script:hdrTray.SettingsWindow.SetStartup((Get-HdrStartupEnabled))
 }
 
 function Get-HdrInstalledVersion {
@@ -1434,7 +1462,6 @@ function Initialize-HdrTray {
         Status = New-Object LocalHdrMenu.TrayStatusItem
         DisplayName = New-Object LocalHdrMenu.TrayStatusItem
         Command = New-Object Windows.Forms.ToolStripMenuItem
-        Brightness = New-Object Windows.Forms.ToolStripMenuItem('SDR brightness...')
         BrightnessPending = $null
         BrightnessEdits = @{}
         SettingsWindow = $null
@@ -1443,9 +1470,8 @@ function Initialize-HdrTray {
         CommandSeparator = New-Object Windows.Forms.ToolStripSeparator
         Displays = New-Object Windows.Forms.ToolStripMenuItem('Displays')
         Refresh = New-Object Windows.Forms.ToolStripMenuItem('Refresh displays')
-        Startup = New-Object Windows.Forms.ToolStripMenuItem('Start with Windows')
         Automatic = New-Object Windows.Forms.ToolStripMenuItem
-        AppSettings = New-Object Windows.Forms.ToolStripMenuItem('Settings...')
+        AppSettings = New-Object Windows.Forms.ToolStripMenuItem('Settings')
         CommunityUpdate = $null
         Automation = New-HdrAutomationState
         PolicyPending = $null
@@ -1493,22 +1519,16 @@ function Initialize-HdrTray {
     [void]$script:hdrTray.ControlsMenu.Items.Add($script:hdrTray.CommandSeparator)
     [void]$script:hdrTray.ControlsMenu.Items.Add($script:hdrTray.Command)
     [void]$script:hdrTray.ControlsMenu.Items.Add($script:hdrTray.Automatic)
-    [void]$script:hdrTray.ControlsMenu.Items.Add($script:hdrTray.Brightness)
     [void]$script:hdrTray.Menu.Items.Add($script:hdrTray.AppSettings)
-    [void]$script:hdrTray.Menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
-    [void]$script:hdrTray.Menu.Items.Add($script:hdrTray.Startup)
     [void]$script:hdrTray.Menu.Items.Add($script:hdrTray.About)
     [void]$script:hdrTray.Menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
     [void]$script:hdrTray.Menu.Items.Add($script:hdrTray.Exit)
     $script:hdrTray.Command.Name = 'HdrAction'
-    $script:hdrTray.Brightness.Name = 'SdrBrightness'
     $script:hdrTray.Status.Name = 'HdrStatus'
     $script:hdrTray.DisplayName.Name = 'Displays'
     $script:hdrTray.Displays.Name = 'Displays'
     $script:hdrTray.Exit.Name = 'ExitAction'
     $script:hdrTray.Refresh.Name = 'RefreshDisplays'
-    $script:hdrTray.Startup.Name = 'Startup'
-    $script:hdrTray.Startup.Checked = Get-HdrStartupEnabled
     $script:hdrTray.Automatic.Name = 'AutoHdrPreference'
     $script:hdrTray.AppSettings.Name = 'AppSettings'
     Set-HdrAutomaticMenuState (Get-HdrAutomationPreference 'AutomaticHdr')
@@ -1532,10 +1552,8 @@ function Initialize-HdrTray {
     [LocalHdrMenu.TrayMenuTheme]::Apply($script:hdrTray.Menu, $script:hdrTray.MenuFont)
     [LocalHdrMenu.TrayMenuTheme]::Apply($script:hdrTray.ControlsMenu, $script:hdrTray.MenuFont)
     [LocalHdrMenu.TrayMenuTheme]::Apply($script:hdrTray.Displays.DropDown, $script:hdrTray.MenuFont)
-    $script:hdrTray.Command.add_Click({ Start-HdrChange ([string]$script:hdrTray.Command.Tag) })
-    $script:hdrTray.Brightness.add_Click({ Show-HdrAppSettings ([string]$script:hdrTray.Brightness.Tag) })
+    $script:hdrTray.Command.add_Click({ param($sender) Start-HdrChange ([string]$sender.Tag) })
     $script:hdrTray.Refresh.add_Click({ Update-HdrTray -NotifyRefresh })
-    $script:hdrTray.Startup.add_Click({ Switch-HdrStartup })
     $script:hdrTray.Automatic.add_Click({ Switch-HdrAutomaticHdr })
     $script:hdrTray.AppSettings.add_Click({ Show-HdrAppSettings })
     $script:hdrTray.CheckUpdates.add_Click({
@@ -1561,7 +1579,7 @@ function Initialize-HdrTray {
         }
     })
     $script:hdrTray.ControlsMenu.add_Opening({ Update-HdrTray })
-    $script:hdrTray.Menu.add_Opening({ $script:hdrTray.ControlsMenu.Close(); Update-HdrTray; $script:hdrTray.Startup.Checked = Get-HdrStartupEnabled })
+    $script:hdrTray.Menu.add_Opening({ $script:hdrTray.ControlsMenu.Close(); Update-HdrTray })
     $script:hdrTray.Exit.add_Click({ [Windows.Forms.Application]::ExitThread() })
     $script:hdrTray.Timer.Interval = 2000
     $script:hdrTray.Timer.add_Tick({
@@ -1608,9 +1626,9 @@ function Initialize-HdrTray {
 }
 
 function Close-HdrTray {
+    Clear-HdrRunningGamePrompt
     if ($script:hdrTray.InstalledScan) { $script:hdrTray.InstalledScan.Worker.Dispose() }
     $script:hdrTray.AboutWindow.Dispose()
-    if ($null -ne $script:hdrTray.RunningAppsPicker) { $script:hdrTray.RunningAppsPicker.Dispose() }
     if ($null -ne $script:hdrTray.EventTimer) { $script:hdrTray.EventTimer.Stop(); $script:hdrTray.EventTimer.Dispose() }
     if ($null -ne $script:hdrTray.EventWindow) { $script:hdrTray.EventWindow.Dispose() }
     if ($null -ne $script:hdrTray.SettingsWindow) { $script:hdrTray.SettingsWindow.Dispose() }
@@ -1635,6 +1653,7 @@ function Close-HdrTray {
 }
 
 function Start-HdrTray {
+    param([string]$SetupReady, [switch]$UpdateComplete)
     try { Register-HdrNotificationProtocol -RefreshShell } catch { Write-HdrDiagnostic 'NOTIFICATION' $_.Exception.Message }
     Initialize-HdrTray
     Write-HdrDiagnostic 'STARTUP' ('HDR Control '+(Get-HdrInstalledVersion)+'; profiles and event refresh ready')
@@ -1642,6 +1661,11 @@ function Start-HdrTray {
         Update-HdrTray
         $script:hdrTray.Icon.Visible = $true
         $script:hdrTray.Timer.Start()
+        if ($SetupReady) {
+            $ready = [Threading.EventWaitHandle]::OpenExisting('Local\HdrSdrMenu.Setup.' + $SetupReady)
+            try { [void]$ready.Set() } finally { $ready.Dispose() }
+        }
+        if ($UpdateComplete) { Show-HdrNotification ("Update complete`nHDR Control "+(Get-HdrInstalledVersion)+" is installed.") }
         [Windows.Forms.Application]::Run()
     } finally { Close-HdrTray }
 }

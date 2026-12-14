@@ -31,7 +31,8 @@ public static class InputProbe {
     public static bool TrackSurvivesErase(IntPtr window,Bitmap frame,Color expected) {
         var thumb=new Rect(); var channel=new Rect();
         ReadRect(window,0x419,IntPtr.Zero,ref thumb); ReadRect(window,0x41a,IntPtr.Zero,ref channel);
-        int x=(channel.Left+thumb.Left)/2,y=(thumb.Top+thumb.Bottom)/2;
+        // The painted track is vertically centered in the control.
+        int x=(channel.Left+thumb.Left)/2,y=(frame.Height-1)/2;
         if(frame.GetPixel(x,y).ToArgb()!=expected.ToArgb()) return false;
         using(var g=Graphics.FromImage(frame)) {
             var dc=g.GetHdc();

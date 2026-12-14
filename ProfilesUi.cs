@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace LocalHdrMenu {
     public sealed class DisplayChoice {
@@ -124,7 +125,9 @@ namespace LocalHdrMenu {
         }
         public static void Theme(Control control) { DialogTheme.Apply(control); }
         public static Label Label(string text,int x,int y,int width=190) { return new Label {Text=text,Bounds=new Rectangle(x,y,width,26)}; }
-        public static Button Button(string text,int x,int y,int width=105) { return new DialogButton {Text=text,Bounds=new Rectangle(x,y,width,36),Primary=text=="Save" || text=="Apply" || text=="Choose"}; }
+        internal static Button Button(string text,ButtonIcon icon,int x,int y,int width=105) {
+            return new DialogButton(icon) {Text=text,Bounds=new Rectangle(x,y,width,36),Primary=icon==ButtonIcon.Save};
+        }
         public static DataGridView Grid(int x,int y,int width,int height) {
             return new DataGridView {Bounds=new Rectangle(x,y,width,height),Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right,
                 AllowUserToAddRows=false,AllowUserToDeleteRows=false,RowHeadersVisible=false,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill,
@@ -150,15 +153,15 @@ namespace LocalHdrMenu {
             Controls.Add(ProfileUi.Label("When the game exits",16,320)); ExitPolicy.SetBounds(220,318,440,28); ExitPolicy.DropDownStyle=ComboBoxStyle.DropDownList;
             ExitPolicy.Items.AddRange(new object[]{"Use default","Return to SDR","Restore previous state"}); ExitPolicy.SelectedIndex=0;
             Controls.Add(ProfileUi.Label("Launch with HDR",16,366)); LaunchPath.SetBounds(220,364,340,28);
-            var browse=ProfileUi.Button("Browse...",568,362,92);
+            var browse=ProfileUi.Button("Browse...",ButtonIcon.Browse,568,362,92);
             browse.Click+=delegate { using(var dialog=new OpenFileDialog {Filter="Programs (*.exe)|*.exe",CheckFileExists=true}) {
                 if(dialog.ShowDialog(this)==DialogResult.OK) { LaunchPath.Text=dialog.FileName; if(String.IsNullOrWhiteSpace(Executable.Text)) Executable.Text=System.IO.Path.GetFileName(dialog.FileName); }
             }};
             Controls.Add(ProfileUi.Label("Arguments",16,407)); Arguments.SetBounds(220,405,440,28);
             Controls.Add(ProfileUi.Label("Working directory",16,448)); WorkingDirectory.SetBounds(220,446,440,28);
             var note=ProfileUi.Label("Launch with HDR enables and verifies the selected displays before starting this program.\r\nFor launchers, set Executable to watch to the actual game. The handoff timeout is 45 seconds.\r\nExact path is optional; leave it blank for store-independent executable matching.",16,495,644); note.Height=82;
-            SaveButton=ProfileUi.Button("Save",440,600,105); SaveButton.DialogResult=DialogResult.OK;
-            var cancel=ProfileUi.Button("Cancel",555,600,105); cancel.DialogResult=DialogResult.Cancel;
+            SaveButton=ProfileUi.Button("Save",ButtonIcon.Save,440,600,105); SaveButton.DialogResult=DialogResult.OK;
+            var cancel=ProfileUi.Button("Cancel",ButtonIcon.Close,555,600,105); cancel.DialogResult=DialogResult.Cancel;
             AcceptButton=SaveButton; CancelButton=cancel;
             Controls.AddRange(new Control[]{Executable,RuleEnabled,ExactPath,Targets,StartDelay,ExitDelay,ExitPolicy,LaunchPath,browse,Arguments,WorkingDirectory,note,SaveButton,cancel});
             var inputs=new DialogTextInput[]{Executable,ExactPath,StartDelay,ExitDelay,LaunchPath,Arguments,WorkingDirectory};
@@ -176,92 +179,124 @@ namespace LocalHdrMenu {
         public void AddTarget(string key,string label,bool selected) { Targets.Items.Add(new DisplayChoice(key,label),selected); }
         public string[] SelectedTargets() { var keys=new List<string>(); foreach(DisplayChoice item in Targets.CheckedItems) keys.Add(item.Key); return keys.ToArray(); }
     }
-    // Delegate process selection to Windows PowerShell's standard grid window.
-    public sealed class RunningAppsPicker : IDisposable {
-        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
-        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window,int command);
-        readonly string childScript;
-        readonly System.Windows.Forms.Timer completionTimer=new System.Windows.Forms.Timer();
-        Process child;
-        string output="",failure="";
-        volatile bool outputClosed,errorClosed;
-        bool finished,disposed;
-        public event EventHandler Completed;
-        public string SelectedExecutable { get; private set; }
-        public string SelectedPath { get; private set; }
-        public Exception Error { get; private set; }
-        public string ThemePath { get; set; }
-        public RunningAppsPicker() : this(null) { }
-        internal RunningAppsPicker(string testScript) {
-            childScript=testScript ?? @"
-$ErrorActionPreference='Stop'
-[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-try {
-    if($env:HDR_PROCESS_GRID_THEME) {
-        try {
-            Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
-            Add-Type -Path $env:HDR_PROCESS_GRID_THEME -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml
-            [LocalHdrMenu.ProcessGridTheme]::Install()
-        } catch { } # Fall back to the standard grid if styling is unavailable.
-    }
-    $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
-    $rows=@(Get-Process | ForEach-Object {
-        $process=$_
-        try {
-            if($process.SessionId -eq $session) {
-                $name=$process.ProcessName+'.exe'
-                $path=try { [string]$process.Path } catch { '' }
-                [pscustomobject]@{Executable=$name;Path=$path}
+    sealed class RunningGamePicker : IDisposable {
+        delegate IntPtr InputHook(int code,IntPtr message,IntPtr data);
+        [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern IntPtr SetWindowsHookEx(int type,InputHook callback,IntPtr module,uint threadId);
+        [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+        [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook,int code,IntPtr message,IntPtr data);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
+        [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint processId);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+        [DllImport("kernel32.dll")] static extern SafeProcessHandle OpenProcess(uint access,bool inherit,uint processId);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+        static extern bool QueryFullProcessImageNameW(SafeProcessHandle process,uint flags,StringBuilder path,ref int length);
+        const int Left=1, Right=2, Escape=4;
+        static readonly string systemApps=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"SystemApps")+Path.DirectorySeparatorChar;
+        static readonly string shellHost=Path.Combine(Environment.SystemDirectory,"ShellHost.exe");
+        readonly Form settings;
+        readonly Action<bool> showPrompt;
+        readonly Action<string> completed;
+        readonly InputHook mouseCallback,keyboardCallback;
+        IntPtr mouseHook,keyboardHook;
+        int pressed;
+        bool completing;
+        Point? selectedPoint;
+
+        internal RunningGamePicker(Form settings,Action<bool> showPrompt,Action<string> completed) {
+            this.settings=settings;
+            this.showPrompt=showPrompt;
+            this.completed=completed;
+            mouseCallback=OnMouse;
+            keyboardCallback=OnKeyboard;
+        }
+        internal void Start() {
+            IntPtr module=GetModuleHandle(null);
+            mouseHook=SetWindowsHookEx(14 /* WH_MOUSE_LL */,mouseCallback,module,0);
+            if(mouseHook==IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            keyboardHook=SetWindowsHookEx(13 /* WH_KEYBOARD_LL */,keyboardCallback,module,0);
+            if(keyboardHook==IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            settings.Hide();
+            showPrompt(false);
+        }
+        IntPtr OnMouse(int code,IntPtr message,IntPtr data) {
+            if(code==0) {
+                switch(message.ToInt32()) {
+                    case 0x0201: if(Capture(Left,true,data)) return (IntPtr)1; break;  // WM_LBUTTONDOWN
+                    case 0x0202: if(Capture(Left,false,data)) return (IntPtr)1; break;
+                    case 0x0204: if(Capture(Right,true,data)) return (IntPtr)1; break; // WM_RBUTTONDOWN
+                    case 0x0205: if(Capture(Right,false,data)) return (IntPtr)1; break;
+                }
             }
-        } catch { } finally { $process.Dispose() }
-    } | Sort-Object Executable,Path -Unique)
-    $selected=$rows | Out-GridView -Title 'Add running game' -OutputMode Single
-    if($null -ne $selected) {
-        $selection=$selected.Executable+[char]0+$selected.Path
-        [Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($selection)))
-    }
-} catch {[Console]::Error.WriteLine($_.Exception.Message); exit 1}
-";
-            completionTimer.Interval=100;
-            completionTimer.Tick+=delegate {
-                if(disposed || finished || child==null || !child.HasExited || !outputClosed || !errorClosed) return;
-                try {
-                    if(child.ExitCode!=0) throw new InvalidOperationException(String.IsNullOrWhiteSpace(failure)?"The running game selector could not start.":failure.Trim());
-                    if(!String.IsNullOrWhiteSpace(output)) {
-                        string[] selection=Encoding.UTF8.GetString(Convert.FromBase64String(output.Trim())).Split(new[]{'\0'},2);
-                        if(selection.Length!=2 || String.IsNullOrWhiteSpace(selection[0])) throw new InvalidOperationException("The game selection was incomplete.");
-                        SelectedExecutable=selection[0]; SelectedPath=selection[1];
-                    }
-                } catch(Exception error) {Error=error;}
-                finished=true; completionTimer.Stop();
-                if(Completed!=null) Completed(this,EventArgs.Empty);
-            };
+            return CallNextHookEx(IntPtr.Zero,code,message,data);
         }
-        public void Start() {
-            if(disposed || child!=null) return;
-            var start=new ProcessStartInfo {
-                FileName=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),@"WindowsPowerShell\v1.0\powershell.exe"),
-                Arguments="-NoLogo -NoProfile -NonInteractive -STA -WindowStyle Hidden -EncodedCommand "+Convert.ToBase64String(Encoding.Unicode.GetBytes(childScript)),
-                UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,
-                RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8
-            };
-            start.EnvironmentVariables["HDR_PROCESS_GRID_THEME"]=ThemePath ?? "";
-            child=new Process {StartInfo=start};
-            child.OutputDataReceived+=delegate(object sender,DataReceivedEventArgs e) {if(e.Data==null) outputClosed=true; else if(output.Length<131072) output+=e.Data;};
-            child.ErrorDataReceived+=delegate(object sender,DataReceivedEventArgs e) {if(e.Data==null) errorClosed=true; else if(failure.Length<4096) failure+=e.Data+Environment.NewLine;};
-            child.Start(); child.BeginOutputReadLine(); child.BeginErrorReadLine(); completionTimer.Start();
+        IntPtr OnKeyboard(int code,IntPtr message,IntPtr data) {
+            if(code==0 && Marshal.ReadInt32(data)==(int)Keys.Escape) {
+                int keyMessage=message.ToInt32();
+                bool down=keyMessage==0x0100 || keyMessage==0x0104; // WM_KEYDOWN, WM_SYSKEYDOWN
+                if(Capture(Escape,down,data)) return (IntPtr)1;
+            }
+            return CallNextHookEx(IntPtr.Zero,code,message,data);
         }
-        public void Activate() {
-            if(disposed || child==null || child.HasExited) return;
-            child.Refresh(); IntPtr handle=child.MainWindowHandle;
-            if(handle!=IntPtr.Zero) {ShowWindowAsync(handle,9);SetForegroundWindow(handle);}
+        bool Capture(int button,bool down,IntPtr data) {
+            if(down) {
+                if(!completing) pressed|=button;
+                return (pressed&button)!=0;
+            }
+            if((pressed&button)==0) return false;
+            pressed&=~button;
+            if(!completing || button!=Left) {
+                selectedPoint=button==Left ? new Point(Marshal.ReadInt32(data),Marshal.ReadInt32(data,4)) : (Point?)null;
+            }
+            completing=true;
+            // Keep both halves of the click out of the game and resolve the window outside the hook.
+            if(pressed==0) settings.BeginInvoke(new MethodInvoker(ResolveSelection));
+            return true;
+        }
+        void ResolveSelection() {
+            if(mouseHook==IntPtr.Zero) return;
+            string path=selectedPoint.HasValue ? ExecutableAt(selectedPoint.Value) : null;
+            if(selectedPoint.HasValue && path==null) {
+                completing=false;
+                showPrompt(true);
+                return;
+            }
+            Dispose();
+            settings.Show();
+            settings.Activate();
+            completed(path);
         }
         public void Dispose() {
-            if(disposed) return;
-            disposed=true; completionTimer.Dispose();
-            if(child!=null) {
-                try {if(!child.HasExited) child.Kill();} catch(InvalidOperationException) { }
-                finally {child.Dispose();child=null;}
+            if(mouseHook!=IntPtr.Zero) {
+                UnhookWindowsHookEx(mouseHook);
+                mouseHook=IntPtr.Zero;
+            }
+            if(keyboardHook!=IntPtr.Zero) {
+                UnhookWindowsHookEx(keyboardHook);
+                keyboardHook=IntPtr.Zero;
+            }
+        }
+        static string ExecutableAt(Point point) {
+            IntPtr window=GetAncestor(WindowFromPoint(point),2 /* GA_ROOT */);
+            if(window==IntPtr.Zero) return null;
+            uint pid,shellPid=0;
+            GetWindowThreadProcessId(window,out pid);
+            IntPtr shell=GetShellWindow();
+            if(shell!=IntPtr.Zero) GetWindowThreadProcessId(shell,out shellPid);
+            if(pid==0 || pid==shellPid || pid==GetCurrentProcessId()) return null;
+            using(var process=OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */,false,pid)) {
+                if(process.IsInvalid) return null;
+                int length=32768;
+                var path=new StringBuilder(length);
+                if(!QueryFullProcessImageNameW(process,0,path,ref length)) return null;
+                string executablePath=path.ToString();
+                // The notification banner can cover part of the game.
+                if(executablePath.StartsWith(systemApps,StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(executablePath,shellHost,StringComparison.OrdinalIgnoreCase)) return null;
+                return String.Equals(Path.GetExtension(executablePath),".exe",StringComparison.OrdinalIgnoreCase) ? executablePath : null;
             }
         }
     }
@@ -284,8 +319,8 @@ try {
                 if(Displays.CurrentCell is DataGridViewCheckBoxCell && Displays.IsCurrentCellDirty)
                     Displays.CommitEdit(DataGridViewDataErrorContexts.Commit);
             };
-            var save=ProfileUi.Button("Save",504,416); save.DialogResult=DialogResult.OK;
-            var cancel=ProfileUi.Button("Cancel",619,416); cancel.DialogResult=DialogResult.Cancel;
+            var save=ProfileUi.Button("Save",ButtonIcon.Save,504,416); save.DialogResult=DialogResult.OK;
+            var cancel=ProfileUi.Button("Cancel",ButtonIcon.Close,619,416); cancel.DialogResult=DialogResult.Cancel;
             Controls.AddRange(new Control[]{PresetName,Displays,save,cancel}); AcceptButton=save; CancelButton=cancel; ProfileUi.AddHeader(this,"Display preset","Save a display setup you can apply in one step."); ProfileUi.Theme(this);
         }
         void AddCheckHeader(DataGridViewColumn column) {
@@ -335,8 +370,8 @@ try {
             Action.SelectedIndexChanged+=delegate { Preset.Enabled=Action.SelectedIndex==3; Targets.Enabled=Action.SelectedIndex!=3; };
             Preset.Enabled=false;
             var note=ProfileUi.Label("No monitor selection means all active HDR monitors.\r\nUnavailable shortcuts are reported when you save.",16,320,564); note.Height=48; Controls.Add(note);
-            var save=ProfileUi.Button("Save",360,376); save.DialogResult=DialogResult.OK;
-            var cancel=ProfileUi.Button("Cancel",475,376); cancel.DialogResult=DialogResult.Cancel;
+            var save=ProfileUi.Button("Save",ButtonIcon.Save,360,376); save.DialogResult=DialogResult.OK;
+            var cancel=ProfileUi.Button("Cancel",ButtonIcon.Close,475,376); cancel.DialogResult=DialogResult.Cancel;
             Controls.AddRange(new Control[]{Key,Action,Preset,Targets,save,cancel}); AcceptButton=save; CancelButton=cancel; ProfileUi.AddHeader(this,"Keyboard shortcut","Choose a key combination and the action it runs."); ProfileUi.Theme(this);
         }
         public int Modifiers { get { return (Alt.Checked?1:0)|(Ctrl.Checked?2:0)|(Shift.Checked?4:0)|(Win.Checked?8:0); }
@@ -383,7 +418,9 @@ try {
             ProfileUi.Initialize(this,"Profiles and shortcuts",880,footer==null?660:660-SettingsFooterHeight);
             DialogTheme.AddSettingsHeader(this,Text,"Choose what happens after a game exits, name your monitors, and manage presets and keyboard shortcuts.");
             var tabs=new DialogTabs {Bounds=new Rectangle(24,116,832,470),Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right};
-            var general=new Panel {Text="Automation and monitors"}; var presets=new Panel {Text="Presets"}; var shortcuts=new Panel {Text="Keyboard shortcuts"};
+            var general=new DialogTabs.Page("Automation and monitors",ButtonIcon.Monitor);
+            var presets=new DialogTabs.Page("Presets",ButtonIcon.List);
+            var shortcuts=new DialogTabs.Page("Keyboard shortcuts",ButtonIcon.Keyboard);
             tabs.TabPages.AddRange(new Panel[]{general,presets,shortcuts});
             general.Controls.Add(ProfileUi.Label("Default after game exit",16,20,230)); ExitPolicy.SetBounds(260,18,460,28);
             ExitPolicy.DropDownStyle=ComboBoxStyle.DropDownList; ExitPolicy.Items.AddRange(new object[]{"Return to SDR","Restore previous state"});
@@ -399,14 +436,16 @@ try {
                 list.SetBounds(16,16,710,365); list.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
                 list.View=View.Details; list.FullRowSelect=true; list.MultiSelect=false; list.HideSelection=false; list.Columns.Add("Name",680);
             }
-            NewPreset=ProfileUi.Button("New...",16,408); EditPreset=ProfileUi.Button("Edit...",131,408); DeletePreset=ProfileUi.Button("Delete",246,408);
+            NewPreset=ProfileUi.Button("New...",ButtonIcon.Add,16,408); EditPreset=ProfileUi.Button("Edit...",ButtonIcon.Edit,131,408); DeletePreset=ProfileUi.Button("Delete",ButtonIcon.Delete,246,408);
             presets.Controls.AddRange(new Control[]{Presets,NewPreset,EditPreset,DeletePreset});
-            NewShortcut=ProfileUi.Button("New...",16,408); EditShortcut=ProfileUi.Button("Edit...",131,408); DeleteShortcut=ProfileUi.Button("Delete",246,408);
+            NewShortcut=ProfileUi.Button("New...",ButtonIcon.Add,16,408); EditShortcut=ProfileUi.Button("Edit...",ButtonIcon.Edit,131,408); DeleteShortcut=ProfileUi.Button("Delete",ButtonIcon.Delete,246,408);
             shortcuts.Controls.AddRange(new Control[]{Shortcuts,NewShortcut,EditShortcut,DeleteShortcut});
             if(footer==null) footer=CreateSettingsFooter();
-            CopyDiagnosticsButton=ProfileUi.Button("Copy diagnostics",24,12,180);
+            CopyDiagnosticsButton=ProfileUi.Button("Copy diagnostics",ButtonIcon.Copy,24,12,180);
             CopyDiagnosticsButton.Height=38;
-            diagnosticsStatus=DialogTheme.Caption("",220,17,400,28);
+            diagnosticsStatus=DialogTheme.Caption("",220,CopyDiagnosticsButton.Top,300,CopyDiagnosticsButton.Height);
+            diagnosticsStatus.TextAlign=ContentAlignment.MiddleLeft;
+            diagnosticsStatus.UseCompatibleTextRendering=false;
             footer.Controls.AddRange(new Control[]{CopyDiagnosticsButton,diagnosticsStatus});
             tabs.TabIndex=0; footer.TabIndex=1;
             diagnosticsTimer.Interval=3000;
@@ -480,7 +519,7 @@ try {
     }
     // Data crossing between the settings STA and the tray never contains WinForms controls.
     public sealed class MonitorBrightness {
-        public string Name,DisplayId,PreferenceKey,Mode,Status,Runtime;
+        public string Name,DisplayId,PreferenceKey,Mode,Status,Runtime,HdrColorProfile;
         public uint Level,CurrentLevel,LastUsedLevel,DayLevel,NightLevel;
         public int DayStart,NightStart;
         public bool Restore,Enforce,Busy,Saving,LevelEdited,HdrOff;
@@ -505,7 +544,6 @@ try {
         int revision;
         internal TabSaveStatus(Form page) {
             Name="SaveStatus";
-            TextAlign=ContentAlignment.MiddleLeft;
             SetBounds(page.ClientSize.Width-144,24,120,30);
             Anchor=AnchorStyles.Top|AnchorStyles.Right;
             if(!SystemInformation.HighContrast) { ForeColor=DialogTheme.Muted; BackColor=page.BackColor; }
@@ -540,12 +578,22 @@ try {
         bool updatingPicker;
         Size pageSize;
         readonly Panel footer;
+        internal readonly DialogCheckBox StartWithWindows=new DialogCheckBox {Name="StartWithWindows",Text="Start with Windows",Enabled=false};
         internal readonly Panel AutomaticOffNotice;
-        internal readonly DialogButton EnableAutomatic=new DialogButton {Text="Enable auto-switching",Dock=DockStyle.Right,Width=182};
-        readonly Panel hdrOffNotice;
-        readonly DialogButton enableHdr=new DialogButton {Text="Enable HDR",Dock=DockStyle.Right,Width=182};
+        internal readonly DialogButton EnableAutomatic=new DialogButton(ButtonIcon.Play) {Text="Enable auto-switching",Dock=DockStyle.Right,Width=182};
+        readonly Label hdrStatus=new Label {Text="HDR is off.",TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true};
+        readonly LinkLabel hdrProfileLink=new LinkLabel {TextAlign=ContentAlignment.MiddleLeft,
+            AutoEllipsis=true,UseMnemonic=false,LinkBehavior=LinkBehavior.AlwaysUnderline,TabIndex=2};
+        readonly DialogButton enableHdr=new DialogButton(ButtonIcon.EnableHdr) {Text="Enable HDR",TabIndex=0};
+        readonly DialogButton disableHdr=new DialogButton(ButtonIcon.DisableHdr) {Text="Disable HDR",TabIndex=1};
         readonly string settingsKey;
         const string PlacementValue="SettingsWindowPlacement";
+        const string ActiveTabValue="SettingsActiveTab";
+        const string NotificationsValue="ShowNotifications";
+
+        public static bool NotificationsEnabled(string settingsKey) {
+            return settingsKey==null || !Equals(Registry.GetValue(settingsKey,NotificationsValue,1),0);
+        }
 
         public SettingsForm() : this(@"HKEY_CURRENT_USER\Software\HdrContextMenu") { }
         internal SettingsForm(string settingsKey) {
@@ -554,10 +602,39 @@ try {
             MaximizeBox=false;
             Padding=new Padding(12,12,12,0);
             footer=CreateSettingsFooter();
-            var actionSpace=new Size(footer.ClientSize.Width-148,footer.Height);
-            var gameActions=new Panel {Size=actionSpace,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right,Visible=false};
+            var notifications=new DialogCheckBox {Name=NotificationsValue,Text="Show notifications",Checked=NotificationsEnabled(settingsKey),
+                Bounds=new Rectangle(footer.ClientSize.Width-282,12,154,38),Anchor=AnchorStyles.Top|AnchorStyles.Right};
+            StartWithWindows.SetBounds(notifications.Left-166,notifications.Top,164,notifications.Height);
+            StartWithWindows.Anchor=notifications.Anchor;
+            StartWithWindows.Click+=delegate {
+                StartWithWindows.Enabled=false;
+                Request("SetStartup",StartWithWindows.Checked);
+            };
+            notifications.Click+=delegate {
+                if(settingsKey==null) return;
+                try { Registry.SetValue(settingsKey,NotificationsValue,notifications.Checked?1:0,RegistryValueKind.DWord); }
+                catch(Exception ex) {
+                    if(!(ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is IOException)) throw;
+                    notifications.Checked=!notifications.Checked;
+                    using(var message=new DialogMessageForm("Could not save the notification preference.",MessageBoxButtons.OK))
+                        message.ShowDialog(this);
+                }
+            };
+            var actionSpace=new Size(StartWithWindows.Left,footer.Height);
+            var brightnessActions=new Panel {Size=actionSpace,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right,TabIndex=0};
+            enableHdr.Bounds=disableHdr.Bounds=new Rectangle(24,notifications.Top,122,notifications.Height);
+            int statusLeft=enableHdr.Right+12;
+            hdrStatus.SetBounds(statusLeft,notifications.Top,actionSpace.Width-statusLeft-8,notifications.Height);
+            hdrProfileLink.Bounds=hdrStatus.Bounds;
+            hdrStatus.Anchor=hdrProfileLink.Anchor=brightnessActions.Anchor;
+            brightnessActions.Controls.AddRange(new Control[]{enableHdr,disableHdr,hdrStatus,hdrProfileLink});
+            var gameActions=new Panel {Size=actionSpace,Anchor=brightnessActions.Anchor,Visible=false,TabIndex=0};
             var profileActions=new Panel {Size=actionSpace,Anchor=gameActions.Anchor,Visible=false};
-            footer.Controls.AddRange(new Control[]{gameActions,profileActions});
+            profileActions.TabIndex=0;
+            StartWithWindows.TabIndex=1;
+            notifications.TabIndex=2;
+            ((Control)CancelButton).TabIndex=3;
+            footer.Controls.AddRange(new Control[]{brightnessActions,gameActions,profileActions,StartWithWindows,notifications});
             Games=new GameListsForm(gameActions,settingsKey); Profiles=new ProfileSettingsForm(profileActions);
             GameSaveStatus=new TabSaveStatus(Games); ProfileSaveStatus=new TabSaveStatus(Profiles);
             var content=new Panel {Dock=DockStyle.Fill,AutoScroll=true,TabIndex=0};
@@ -569,12 +646,12 @@ try {
                 // reduces the page width without also forcing a horizontal bar.
                 pageSize=new Size(Sections.Width-SystemInformation.VerticalScrollBarWidth,Sections.Height);
                 Sections.Dock=DockStyle.Fill;
-                RestorePlacement();
+                RestoreWindowPreferences();
                 LocationChanged+=delegate { UpdateResizeLimit(); };
             };
-            var brightness=new Panel {Text="SDR brightness"};
-            var games=new Panel {Text="Game lists"};
-            var profiles=new Panel {Text="Profiles and shortcuts"};
+            var brightness=new DialogTabs.Page("SDR brightness",ButtonIcon.Brightness);
+            var games=new DialogTabs.Page("Game lists",ButtonIcon.Game);
+            var profiles=new DialogTabs.Page("Profiles and shortcuts",ButtonIcon.Equalizer);
             Sections.TabPages.AddRange(new Panel[]{brightness,games,profiles});
             var displayBar=new Panel {Dock=DockStyle.Top,Height=100,Width=896};
             DialogTheme.AddSettingsHeader(displayBar,brightness.Text,"Adjust SDR content brightness and scheduling for the selected HDR display.");
@@ -589,12 +666,15 @@ try {
             brightnessBody.Controls.Add(empty);
             brightness.Controls.Add(brightnessBody); brightness.Controls.Add(displayBar);
             DialogTheme.Apply(this);
+            if(!SystemInformation.HighContrast) {
+                hdrStatus.ForeColor=Color.FromArgb(255,215,138);
+                hdrProfileLink.LinkColor=DialogTheme.Accent;
+                hdrProfileLink.ActiveLinkColor=DialogTheme.Text;
+            }
             AutomaticOffNotice=AddNotice(games,"Auto-switching is off. Game detection is paused.",EnableAutomatic);
-            hdrOffNotice=AddNotice(brightness,"HDR is off. Enable HDR to adjust SDR brightness.",enableHdr);
-            enableHdr.Click+=delegate {
-                enableHdr.Enabled=false;
-                Request("EnableHdr",selectedId);
-            };
+            enableHdr.Click+=delegate { RequestHdrChange("EnableHdr"); };
+            disableHdr.Click+=delegate { RequestHdrChange("DisableHdr"); };
+            hdrProfileLink.LinkClicked+=delegate { Request("ColorProfileSettings",selectedId); };
             Games.Embed(games); Profiles.Embed(profiles);
             Games.BringToFront();
             EnableAutomatic.Click+=delegate {
@@ -607,6 +687,7 @@ try {
             };
             Profiles.SetDataLoaded(false);
             Sections.SelectedIndexChanged+=delegate {
+                brightnessActions.Visible=Sections.SelectedIndex==0;
                 gameActions.Visible=Sections.SelectedIndex==1;
                 profileActions.Visible=Sections.SelectedIndex==2;
                 if(Sections.SelectedIndex!=0 && Brightness!=null) Brightness.CommitEdits();
@@ -643,13 +724,14 @@ try {
                 var bounds=WindowState==FormWindowState.Normal ? Bounds : RestoreBounds;
                 try {
                     Registry.SetValue(settingsKey,PlacementValue,new string[]{bounds.X.ToString(),bounds.Y.ToString(),bounds.Height.ToString(),bounds.Width.ToString()},RegistryValueKind.MultiString);
+                    Registry.SetValue(settingsKey,ActiveTabValue,Sections.SelectedIndex,RegistryValueKind.DWord);
                 } catch(UnauthorizedAccessException) { } catch(System.Security.SecurityException) { } catch(IOException) { }
             };
             SetDisplays(displays);
         }
         static Panel AddNotice(Panel page,string message,DialogButton action) {
             var notice=new Panel {Dock=DockStyle.Top,Height=46,Padding=new Padding(12,5,12,5),Visible=false};
-            var label=new Label {Text=message,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft};
+            var label=new Label {Text=message,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,UseCompatibleTextRendering=false};
             notice.Controls.Add(label); notice.Controls.Add(action);
             page.Controls.Add(notice);
             DialogTheme.Apply(notice);
@@ -679,10 +761,14 @@ try {
             if(minimum.Width>workArea.Width) minimum.Height+=SystemInformation.HorizontalScrollBarHeight;
             MinimumSize=new Size(Math.Min(minimum.Width,workArea.Width),Math.Min(minimum.Height,workArea.Height));
         }
-        void RestorePlacement() {
+        void RestoreWindowPreferences() {
             string[] saved=null;
+            int? activeTab=null;
             if(settingsKey!=null && StartPosition!=FormStartPosition.Manual) {
-                try { saved=Registry.GetValue(settingsKey,PlacementValue,null) as string[]; }
+                try {
+                    saved=Registry.GetValue(settingsKey,PlacementValue,null) as string[];
+                    activeTab=Registry.GetValue(settingsKey,ActiveTabValue,null) as int?;
+                }
                 catch(UnauthorizedAccessException) { } catch(System.Security.SecurityException) { } catch(IOException) { }
             }
             int x=0,y=0,height=0;
@@ -694,12 +780,13 @@ try {
             int savedWidth;
             if(restore && saved.Length==4 && int.TryParse(saved[3],out savedWidth) && savedWidth>0)
                 width=Math.Max(MinimumSize.Width,Math.Min(savedWidth,area.Width));
-            if(!restore) height=Math.Max(Height,area.Height*85/100);
+            if(!restore) height=Height;
             Size=new Size(width,Math.Max(MinimumSize.Height,Math.Min(height,area.Height)));
             if(StartPosition==FormStartPosition.Manual) return;
             Location=restore
                 ? new Point(Math.Max(area.Left,Math.Min(x,area.Right-Width)),Math.Max(area.Top,Math.Min(y,area.Bottom-Height)))
                 : new Point(area.Left+(area.Width-Width)/2,area.Top+(area.Height-Height)/2);
+            if(activeTab.HasValue) Sections.SelectedIndex=activeTab.Value;
         }
         void SaveGeneralSettings() {
             if(!Profiles.DataLoaded) return;
@@ -720,12 +807,11 @@ try {
             if(Brightness!=null && Brightness.EditId==edit.EditId) Brightness.SaveStatus.ClearFeedback();
         }
         void Request(string command,object value) { if(Command!=null) Command(command,value); }
-
-        public void SelectDisplay(string id) {
-            selectedId=id;
-            Sections.SelectedIndex=0;
-            RefreshBrightness();
+        void RequestHdrChange(string command) {
+            enableHdr.Enabled=disableHdr.Enabled=false;
+            Request(command,selectedId);
         }
+
         internal void SetAutomaticSwitching(bool enabled) {
             AutomaticOffNotice.Visible=!enabled;
             EnableAutomatic.Enabled=true;
@@ -748,8 +834,23 @@ try {
             try { DisplayPicker.SelectedIndex=index; DisplayPicker.Enabled=displays.Length>0; }
             finally { updatingPicker=false; }
             var d=index<0 ? null : displays[index];
-            hdrOffNotice.Visible=d!=null && d.HdrOff;
-            enableHdr.Enabled=d!=null && d.HdrOff && !d.Busy;
+            bool hdrOff=d!=null && d.HdrOff;
+            bool hdrOn=d!=null && !d.HdrOff;
+            hdrProfileLink.Visible=hdrOn;
+            hdrStatus.Visible=hdrOff;
+            enableHdr.Visible=hdrOff;
+            disableHdr.Visible=hdrOn;
+            enableHdr.Enabled=hdrOff && !d.Busy;
+            disableHdr.Enabled=hdrOn && !d.Busy;
+            if(hdrOn) {
+                string prefix=String.IsNullOrEmpty(d.HdrColorProfile) ? "" : "HDR profile: ";
+                string text=prefix.Length==0 ? "No HDR profile selected" : prefix+d.HdrColorProfile;
+                if(hdrProfileLink.Text!=text) {
+                    hdrProfileLink.Text=text;
+                    hdrProfileLink.LinkArea=new LinkArea(prefix.Length,text.Length-prefix.Length);
+                }
+                hdrProfileLink.AccessibleDescription="Open Windows color profile settings for "+d.Name+".";
+            }
             if(Brightness!=null && (d==null || Brightness.DisplayId!=d.DisplayId || Brightness.PreferenceKey!=d.PreferenceKey)) {
                 Brightness.CommitEdits();
                 Brightness.Dispose(); Brightness=null;
@@ -804,7 +905,9 @@ try {
             public Action ConfirmSave,EndSaveDispatch;
         }
         public readonly ActionButton RefreshButton=new ActionButton(),UpdateCommunityButton=new ActionButton(),EditCustomButton=new ActionButton(),
-            AddRunningButton=new ActionButton(),AddGameButton=new ActionButton(),EditRuleButton=new ActionButton(),LaunchButton=new ActionButton(),ShortcutButton=new ActionButton(),RemoveButton=new ActionButton();
+            AddGameButton=new ActionButton(),EditRuleButton=new ActionButton(),LaunchButton=new ActionButton(),ShortcutButton=new ActionButton(),RemoveButton=new ActionButton();
+        readonly ActionButton addRunningButton=new ActionButton();
+        public event Action<string> RunningGameSelected;
         public event Action<string[],bool> EnableRequested;
         public event Action<string,object> CommandRequested;
         // The tray calls this only after persistence succeeds. A delayed operation can
@@ -816,7 +919,12 @@ try {
         volatile string activeBrightnessId;
         public string ActiveBrightnessId { get { return IsDisposed ? null : activeBrightnessId; } }
 
-        public void SelectDisplay(string id) { updates.Enqueue(window=>window.SelectDisplay(id)); }
+        public void SetStartup(bool enabled) {
+            updates.Enqueue(window=>{
+                window.StartWithWindows.Checked=enabled;
+                window.StartWithWindows.Enabled=true;
+            });
+        }
         public void SetAutomaticSwitching(bool enabled) { updates.Enqueue(window=>window.SetAutomaticSwitching(enabled)); }
         public void SetCommunityApps(bool enabled) {
             updates.Enqueue(window=>{
@@ -868,10 +976,10 @@ try {
         public event EventHandler Failed;
         public bool IsDisposed { get { return disposed || finished; } }
         public string SelectedExecutable { get { return requestExecutable ?? selectedExecutable; } }
-        public SettingsWindow() : this(delegate {return new SettingsForm();}) { }
+        public SettingsWindow(string settingsKey) : this(delegate {return new SettingsForm(settingsKey);}) { }
         internal SettingsWindow(Func<SettingsForm> createForm) {
             this.createForm=createForm;
-            actions=new ActionButton[]{RefreshButton,UpdateCommunityButton,EditCustomButton,AddRunningButton,AddGameButton,EditRuleButton,LaunchButton,ShortcutButton,RemoveButton};
+            actions=new ActionButton[]{RefreshButton,UpdateCommunityButton,EditCustomButton,addRunningButton,AddGameButton,EditRuleButton,LaunchButton,ShortcutButton,RemoveButton};
             dispatchTimer.Interval=50;
             dispatchTimer.Tick+=delegate {
                 if(disposed || dispatching) return;
@@ -887,6 +995,7 @@ try {
                 try {
                     if(request.Enabled.HasValue) {if(EnableRequested!=null) EnableRequested(request.Games,request.Enabled.Value);}
                     else if(request.Command!=null) { if(CommandRequested!=null) CommandRequested(request.Command,request.Data); }
+                    else if(actions[request.Action]==addRunningButton) { if(RunningGameSelected!=null) RunningGameSelected((string)request.Data); }
                     else actions[request.Action].Raise();
                 }
                 finally {
@@ -918,6 +1027,8 @@ try {
             try {
                 using(var window=createForm()) using(var timer=new System.Windows.Forms.Timer {Interval=30}) {
                     var form=window.Games;
+                    RunningGamePicker picker=null;
+                    Action<string> prompt=message=>requests.Enqueue(new Request {Command="RunningGamePrompt",Data=message});
                     window.Command+=delegate(string command,object data) {
                         var request=new Request {Command=command,Data=data};
                         switch(command) {
@@ -944,6 +1055,27 @@ try {
                             if(Interlocked.CompareExchange(ref busy,1,0)!=0) return;
                             form.AllowToggle=false;
                             var request=new Request {Action=index,Executable=form.SelectedExecutable};
+                            if(actions[index]==addRunningButton) {
+                                picker=new RunningGamePicker(window,retry=>prompt(retry ? "No executable found." : "Add running game"),path=>{
+                                    picker=null;
+                                    prompt(null);
+                                    if(path==null) {
+                                        Interlocked.Exchange(ref busy,0);
+                                        return;
+                                    }
+                                    request.Data=path;
+                                    TrackSave(request,window.GameSaveStatus,false);
+                                    requests.Enqueue(request);
+                                });
+                                try { picker.Start(); }
+                                catch(Exception error) {
+                                    picker.Dispose();
+                                    picker=null;
+                                    Interlocked.Exchange(ref busy,0);
+                                    using(var message=new DialogMessageForm(error.Message,MessageBoxButtons.OK)) message.ShowDialog(window);
+                                }
+                                return;
+                            }
                             if(actions[index]!=RefreshButton && actions[index]!=EditCustomButton)
                                 TrackSave(request,window.GameSaveStatus,false);
                             requests.Enqueue(request);
@@ -954,6 +1086,7 @@ try {
                     Row[] displayed=emptyRows;
                     Action apply=delegate {
                         if(disposed) {window.Close();return;}
+                        if(picker!=null) return;
                         Action<SettingsForm> update;
                         while(updates.TryDequeue(out update)) update(window);
                         activeBrightnessId=window.ActiveBrightnessId;
@@ -991,7 +1124,10 @@ try {
                         if(Object.ReferenceEquals(snapshot,emptyRows)) requests.Enqueue(new Request {Command="LoadGames"});
                     };
                     if(disposed) return;
-                    Application.Run(window);
+                    try { Application.Run(window); }
+                    finally {
+                        if(picker!=null) { picker.Dispose(); prompt(null); }
+                    }
                 }
             } catch(Exception error) {Error=error;}
             finally {handle=IntPtr.Zero; finished=true;}

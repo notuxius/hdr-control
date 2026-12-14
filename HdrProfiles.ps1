@@ -10,7 +10,7 @@ function ConvertTo-HdrAppKey([string]$Name) {
     return $value.ToLowerInvariant()
 }
 
-function Get-HdrProfilesPath { Join-Path $PSScriptRoot 'HdrProfiles.json' }
+function Get-HdrProfilesPath { Join-Path (Get-HdrDataDirectory) 'HdrProfiles.json' }
 function New-HdrProfiles {
     [pscustomobject]@{Version=1;ExitPolicy='Sdr';Rules=@();Monitors=@();Presets=@();Bindings=@()}
 }
@@ -118,7 +118,7 @@ function Get-HdrMonitorName($Display,$Profiles) {
 function Write-HdrDiagnostic([string]$Category,[string]$Message) {
     try {
         $line='{0} [{1}] {2}' -f [DateTime]::UtcNow.ToString('o'),$Category,($Message -replace '[\r\n]+',' ')
-        $path=Join-Path $PSScriptRoot 'HdrDiagnostics.log'
+        $path=Join-Path (Get-HdrDataDirectory) 'HdrDiagnostics.log'
         if ([IO.File]::Exists($path) -and [IO.FileInfo]::new($path).Length -gt 256KB) {
             [IO.File]::Copy($path,$path+'.previous',$true); [IO.File]::WriteAllText($path,'')
         }
@@ -138,7 +138,7 @@ function Get-HdrDiagnostics {
             $lines+=('{0}: supported={1}, enabled={2}, active={3}, API={4}, SDR level={5}' -f $d.Name,$d.HdrSupported,$d.HdrEnabled,$d.HdrActive,$d.Api,$d.SdrWhiteLevel)
         }
     } catch { $lines+='Display read error: '+$_.Exception.Message }
-    $path=Join-Path $PSScriptRoot 'HdrDiagnostics.log'
+    $path=Join-Path (Get-HdrDataDirectory) 'HdrDiagnostics.log'
     if ([IO.File]::Exists($path)) { $lines+=@('','Recent events:'); $lines+=@(Get-Content -LiteralPath $path -Tail 80) }
     return ($lines -join [Environment]::NewLine)
 }
@@ -427,7 +427,7 @@ function Register-HdrBindings {
 }
 function Get-HdrRequestDirectory {
     # Session-specific, under the existing user-writable runtime directory.
-    Join-Path $PSScriptRoot ('requests-'+[Diagnostics.Process]::GetCurrentProcess().SessionId)
+    Join-Path (Get-HdrDataDirectory) ('requests-'+[Diagnostics.Process]::GetCurrentProcess().SessionId)
 }
 function Publish-HdrManualChange([string]$DisplayId) {
     $directory=Get-HdrRequestDirectory; [void][IO.Directory]::CreateDirectory($directory)
@@ -591,29 +591,6 @@ function Show-HdrGameRule([string]$Executable='', [string]$LaunchPath='', [Actio
         }
     } catch { [void](Show-HdrMessage $_.Exception.Message) }
     finally { if ($null -ne $form) { $form.Dispose() } }
-}
-function Show-HdrRunningApps {
-    $script:hdrTray.RunningAppsSaveConfirmation=$script:hdrTray.SettingsWindow.SaveConfirmation
-    if ($null -ne $script:hdrTray.RunningAppsPicker) { $script:hdrTray.RunningAppsPicker.Activate(); return }
-    $picker=[LocalHdrMenu.RunningAppsPicker]::new()
-    $picker.ThemePath=Join-Path $PSScriptRoot 'ProcessGridTheme.cs'
-    $script:hdrTray.RunningAppsPicker=$picker
-    $picker.add_Completed({
-        param($sender,$eventArgs)
-        $script:hdrTray.RunningAppsPicker=$null
-        $confirmation=$script:hdrTray.RunningAppsSaveConfirmation
-        $script:hdrTray.RunningAppsSaveConfirmation=$null
-        $exe=$sender.SelectedExecutable; $path=$sender.SelectedPath; $failure=$sender.Error
-        $sender.Dispose()
-        if ($null -ne $failure) { [void](Show-HdrMessage $failure.Message) }
-        elseif ($exe) { [void](Show-HdrGameRule $exe $path -Confirmation $confirmation) }
-    })
-    try {
-        $picker.Start()
-    } catch {
-        $script:hdrTray.RunningAppsPicker=$null; $script:hdrTray.RunningAppsSaveConfirmation=$null; $picker.Dispose()
-        [void](Show-HdrMessage $_.Exception.Message)
-    }
 }
 function Get-HdrSelectedGameRule {
     $exe=$script:hdrTray.SettingsWindow.SelectedExecutable
