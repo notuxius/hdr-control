@@ -69,6 +69,16 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         Show-TestWindow $game $scale
         $game.Executable.Text='ExampleGame.exe'
         Assert ($game.Executable.Editor.Text -eq 'ExampleGame.exe') 'Executable field did not load saved text'
+        $browse=@($game.Controls | Where-Object Text -eq 'Browse...' | Sort-Object Top)
+        Assert ($browse.Count -eq 2 -and $browse[0].AccessibleName -match 'watch' -and $browse[1].AccessibleName -match 'launch') 'Watch and launch need distinct Browse buttons'
+        $fields=@($game.Executable,$game.LaunchPath)
+        for($i=0;$i -lt $fields.Count;$i++) {
+            $field=$fields[$i]; $button=$browse[$i]
+            Assert ($button.Top -eq $field.Top -and $button.Left -gt $field.Right -and $button.Right -le $game.ClientSize.Width) "Browse button misplaced at scale $scale"
+            [void]$field.Editor.Focus()
+            [void]$game.SelectNextControl($field.Editor,$true,$true,$true,$false)
+            Assert $button.Focused "Tab should reach Browse after $($field.AccessibleName)"
+        }
         $game.Arguments.Editor.Text='--fullscreen --profile "HDR"'
         Assert ($game.Arguments.Text -eq '--fullscreen --profile "HDR"') 'Launch arguments changed during editing'
         $game.StartDelay.Value=10

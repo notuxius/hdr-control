@@ -1,6 +1,6 @@
 # HDR Control
 
-Current source version: **1.7.4**.
+Current source version: **1.8.0**.
 
 Control HDR, automate switching, and adjust SDR brightness on Windows. Formerly **HDR Context Menu**.
 
@@ -110,7 +110,9 @@ Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File tests\Automati
 
 Upgrading preserves your startup and automatic HDR preferences. Existing app-list entries continue to work without profiles.
 
-**Game settings:** select a game in **Game lists**, then choose **Game settings...**. Unchecking **Enable this game** excludes it. The optional exact executable path narrows matching when unrelated programs share a filename; leave it blank for name-based, store-independent matching. Saved editor rules take precedence over the community and text lists. A process whose exact path cannot be read suspends automatic decisions until the scan succeeds.
+In **Game lists**, choose **Add game** or select a game and open **Game settings...**. Next to **Executable to watch**, choose **Browse...** to pick the game's `.exe` or type its filename. Browsing leaves **Launch with HDR** unchanged. If **Exact path** is already filled in, it updates to the selected file. Leave it blank to match by filename across installations.
+
+Unchecking **Enable this game** excludes it. Saved editor rules take precedence over the community and text lists. A process whose exact path cannot be read suspends automatic decisions until the scan succeeds.
 
 **Launch with HDR:** save the program path, arguments, and optional working directory in Game settings. Use the launch button or create a `.lnk` shortcut in a location you choose. The helper resolves the selected monitors, enables HDR through its normal queue, verifies the result, and only then starts the program. Failure to prepare HDR within 45 seconds cancels the launch. For a launcher, set the watched executable to the actual game; the helper waits up to 45 seconds for that executable to appear. It never kills or restarts games. Explicit launches also work while automatic detection is off. If a game exits before its configured startup delay, ordinary detection does not turn HDR on afterward.
 

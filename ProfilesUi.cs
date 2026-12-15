@@ -143,7 +143,11 @@ namespace LocalHdrMenu {
         public readonly Button SaveButton;
         public GameRuleForm() {
             ProfileUi.Initialize(this,"Game HDR settings",680,650);
-            Controls.Add(ProfileUi.Label("Executable to watch",16,18)); Executable.SetBounds(220,16,440,28);
+            Controls.Add(ProfileUi.Label("Executable to watch",16,18)); Executable.SetBounds(220,16,340,28);
+            var browseWatch=BrowseButton("Browse for executable to watch",Executable.Top,delegate(string path) {
+                Executable.Text=Path.GetFileName(path);
+                if(!String.IsNullOrWhiteSpace(ExactPath.Text)) ExactPath.Text=path;
+            });
             RuleEnabled.Text="Enable this game (unchecked excludes it)"; RuleEnabled.SetBounds(220,51,440,28);
             Controls.Add(ProfileUi.Label("Exact path (optional)",16,91)); ExactPath.SetBounds(220,89,440,28);
             Controls.Add(ProfileUi.Label("Monitors",16,130)); Targets.SetBounds(220,128,440,112); Targets.CheckOnClick=true;
@@ -153,28 +157,37 @@ namespace LocalHdrMenu {
             Controls.Add(ProfileUi.Label("When the game exits",16,320)); ExitPolicy.SetBounds(220,318,440,28); ExitPolicy.DropDownStyle=ComboBoxStyle.DropDownList;
             ExitPolicy.Items.AddRange(new object[]{"Use default","Return to SDR","Restore previous state"}); ExitPolicy.SelectedIndex=0;
             Controls.Add(ProfileUi.Label("Launch with HDR",16,366)); LaunchPath.SetBounds(220,364,340,28);
-            var browse=ProfileUi.Button("Browse...",ButtonIcon.Browse,568,362,92);
-            browse.Click+=delegate { using(var dialog=new OpenFileDialog {Filter="Programs (*.exe)|*.exe",CheckFileExists=true}) {
-                if(dialog.ShowDialog(this)==DialogResult.OK) { LaunchPath.Text=dialog.FileName; if(String.IsNullOrWhiteSpace(Executable.Text)) Executable.Text=System.IO.Path.GetFileName(dialog.FileName); }
-            }};
+            var browseLaunch=BrowseButton("Browse for program to launch with HDR",LaunchPath.Top,delegate(string path) {
+                LaunchPath.Text=path;
+                if(String.IsNullOrWhiteSpace(Executable.Text)) Executable.Text=Path.GetFileName(path);
+            });
             Controls.Add(ProfileUi.Label("Arguments",16,407)); Arguments.SetBounds(220,405,440,28);
             Controls.Add(ProfileUi.Label("Working directory",16,448)); WorkingDirectory.SetBounds(220,446,440,28);
             var note=ProfileUi.Label("Launch with HDR enables and verifies the selected displays before starting this program.\r\nFor launchers, set Executable to watch to the actual game. The handoff timeout is 45 seconds.\r\nExact path is optional; leave it blank for store-independent executable matching.",16,495,644); note.Height=82;
             SaveButton=ProfileUi.Button("Save",ButtonIcon.Save,440,600,105); SaveButton.DialogResult=DialogResult.OK;
             var cancel=ProfileUi.Button("Cancel",ButtonIcon.Close,555,600,105); cancel.DialogResult=DialogResult.Cancel;
             AcceptButton=SaveButton; CancelButton=cancel;
-            Controls.AddRange(new Control[]{Executable,RuleEnabled,ExactPath,Targets,StartDelay,ExitDelay,ExitPolicy,LaunchPath,browse,Arguments,WorkingDirectory,note,SaveButton,cancel});
+            var controls=new Control[]{Executable,browseWatch,RuleEnabled,ExactPath,Targets,StartDelay,ExitDelay,ExitPolicy,LaunchPath,browseLaunch,Arguments,WorkingDirectory,note,SaveButton,cancel};
+            Controls.AddRange(controls);
+            for(int i=0;i<controls.Length;i++) controls[i].TabIndex=i;
             var inputs=new DialogTextInput[]{Executable,ExactPath,StartDelay,ExitDelay,LaunchPath,Arguments,WorkingDirectory};
             string[] names={"Executable to watch","Exact path (optional)","Delay before HDR in seconds","Delay after exit in seconds","Launch executable","Launch arguments","Working directory"};
             for(int i=0;i<inputs.Length;i++) { inputs[i].Height=36; inputs[i].AccessibleName=names[i]; }
-            Executable.TabIndex=0; RuleEnabled.TabIndex=1; ExactPath.TabIndex=2; Targets.TabIndex=3;
-            StartDelay.TabIndex=4; ExitDelay.TabIndex=5; ExitPolicy.TabIndex=6; LaunchPath.TabIndex=7;
-            browse.TabIndex=8; Arguments.TabIndex=9; WorkingDirectory.TabIndex=10; SaveButton.TabIndex=11; cancel.TabIndex=12;
             ProfileUi.AddHeader(this,"Game HDR settings","Choose a game, its displays, and how HDR behaves when it starts and exits.");
             SaveButton.Anchor=cancel.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
             Load+=delegate { SaveButton.Top=cancel.Top=ClientSize.Height-SaveButton.Height-Font.Height; };
             ProfileUi.Theme(this);
             foreach(var input in inputs) input.ApplyTheme();
+        }
+        Button BrowseButton(string title,int top,Action<string> selected) {
+            var button=ProfileUi.Button("Browse...",ButtonIcon.Browse,568,top,92);
+            button.AccessibleName=title;
+            button.Click+=delegate {
+                using(var dialog=new OpenFileDialog {Title=title,Filter="Programs (*.exe)|*.exe",CheckFileExists=true,RestoreDirectory=true}) {
+                    if(dialog.ShowDialog(this)==DialogResult.OK) selected(dialog.FileName);
+                }
+            };
+            return button;
         }
         public void AddTarget(string key,string label,bool selected) { Targets.Items.Add(new DisplayChoice(key,label),selected); }
         public string[] SelectedTargets() { var keys=new List<string>(); foreach(DisplayChoice item in Targets.CheckedItems) keys.Add(item.Key); return keys.ToArray(); }
