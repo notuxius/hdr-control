@@ -39,7 +39,8 @@ function Check-RowActionsFit($List) {
     $style=[GameListInput]::GetWindowLong($List.Handle,-16)
     Assert (-not ($style -band 0x100000)) "Horizontal scrollbar on $($List.AccessibleName)"
     $dots=$List.TopItem.SubItems[$List.Columns.Count-1].Bounds
-    Assert ($dots.Width -gt 0 -and $dots.Left -ge 0 -and $dots.Right -le $List.ClientSize.Width) "Row menu clipped on $($List.AccessibleName)"
+    Assert ($dots.Width -gt 0 -and $dots.Left -ge 0 -and $dots.Right -eq $List.ClientSize.Width) "Row menu must reach the edge of $($List.AccessibleName)"
+    Assert ($List.Left -eq 0 -and $List.Top -eq 0 -and $List.Width -eq $List.Parent.ClientSize.Width) 'Game list must fill the tab width without padding'
 }
 function Wait-ForSingleClick {
     $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -62,6 +63,21 @@ function Check-MenuCorners($Menu) {
     foreach($y in 0,($h-1)) {
         Assert ($region.IsVisible(($w -shr 1),$y)) 'Popup top or bottom is clipped'
     }
+    $image=[Drawing.Bitmap]::new($w,$h)
+    $device=$Menu.CreateGraphics()
+    try { $image.SetResolution($device.DpiX,$device.DpiY) } finally { $device.Dispose() }
+    $canvas=[Drawing.Graphics]::FromImage($image)
+    try {
+        $Menu.Renderer.DrawToolStripBorder([Windows.Forms.ToolStripRenderEventArgs]::new($canvas,$Menu))
+        $radius=[int][Math]::Ceiling(8*$canvas.DpiX/96)
+        foreach($x in (0..$radius + ($w-1-$radius)..($w-1))) {
+            foreach($y in (0..$radius + ($h-1-$radius)..($h-1))) {
+                if($image.GetPixel($x,$y).A) {
+                    Assert ($region.IsVisible($x,$y)) "Popup corner clips border pixel at $x,$y"
+                }
+            }
+        }
+    } finally { $canvas.Dispose(); $image.Dispose() }
 }
 $form=[LocalHdrMenu.GameListsForm]::new()
 try {
@@ -92,7 +108,8 @@ try {
         Assert (@($tabs.TabPages | Where-Object Visible).Count -eq 1) 'Tab switch must show exactly one page'
         Assert ($lists[$index].Visible -and -not @($tabs.TabPages[$index].Controls | Where-Object {$_ -is [Windows.Forms.Label] -and $_.Visible}).Count) 'Populated tab must show its table without the empty hint'
         Check-RowActionsFit $lists[$index]
-        $widths=($lists[$index].Columns.Width -join ',')
+        # More takes the extra width when there is no scrollbar.
+        $widths=($lists[$index].Columns.Width[0..3] -join ',')
         if($times.Count -eq 1) { $expectedWidths=$widths }
         Assert ($widths -eq $expectedWidths) "Column widths changed on tab $index ($widths vs $expectedWidths)"
     }
@@ -109,7 +126,8 @@ try {
         $defaults.TopItem=$defaults.Items[799]
         $lastRow=$defaults.GetItemRect(799)
         Assert ($lastRow.Bottom -eq $defaults.ClientSize.Height) "Scrollbar extends past the last game at window height $height ($($lastRow.Bottom) vs $($defaults.ClientSize.Height))"
-        Assert (($defaults.Parent.ClientSize.Height-$defaults.Bottom) -ge $lastRow.Height) 'Expected at least one row of space below the scrollbar'
+        $remaining=$defaults.Parent.ClientSize.Height-$defaults.Bottom
+        Assert ($remaining -ge 0 -and $remaining -lt $lastRow.Height) 'The list should fit every whole row available in the tab'
     }
     $defaults.TopItem=$defaults.Items[0]
     $defaults.EnsureVisible(25)
@@ -198,7 +216,7 @@ try {
             }
         } finally { $bitmap.Dispose() }
     }
-    Assert (($list.Columns.Width -join ',') -eq ($defaults.Columns.Width -join ',')) 'Tab layouts diverged after resize'
+    Assert (($list.Columns.Width[0..3] -join ',') -eq ($defaults.Columns.Width[0..3] -join ',')) 'Column dividers moved between tabs after resize'
     $script:toggle=''; $form.add_EnableRequested({param($exe,$enable) $script:toggle="$exe=$enable"})
     $script:edits=@(); $form.EditRuleButton.add_Click({$script:edits+=@($form.SelectedExecutable)})
     foreach ($i in 0,1) {

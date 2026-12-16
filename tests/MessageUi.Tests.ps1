@@ -1,15 +1,16 @@
 param([string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-Add-Type -Path @((Join-Path $repo 'TrayTheme.cs'),(Join-Path $repo 'ProfilesUi.cs')) -ReferencedAssemblies System.Windows.Forms,System.Drawing,UIAutomationProvider,UIAutomationTypes,WindowsBase
+. (Join-Path $repo 'HdrTray.ps1')
 [Windows.Forms.Application]::EnableVisualStyles()
 function Assert($condition,$message) { if(-not $condition) {throw $message} }
 if($OutputDirectory) {[void][IO.Directory]::CreateDirectory($OutputDirectory)}
+$icon=[LocalHdrMenu.DialogButton].GetField('icon','Instance,NonPublic')
 foreach($scale in @(1.0,1.25,1.5,2.0)) {
-    foreach($kind in @('OK','YesNo','OKCancel','YesNoCancel','RetryCancel')) {
+    foreach($scenario in @('About','OK','YesNo','OKCancel','YesNoCancel','RetryCancel')) {
+        $kind=if($scenario -eq 'About') {'OK'} else {$scenario}
         $message="Left click: HDR controls`r`nRight click: Settings and app options`r`nMiddle click: Toggle HDR"
-        $version=if($kind -eq 'OK') {'1.1.0'}
+        $version=if($scenario -eq 'About') {'1.1.0'}
         $form=[LocalHdrMenu.DialogMessageForm]::new($message,[Windows.Forms.MessageBoxButtons]$kind,$version)
         try {
             $form.ShowInTaskbar=$false; $form.StartPosition='Manual'; $form.Location=[Drawing.Point]::new(-30000,-30000)
@@ -18,11 +19,20 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
             Assert ($form.MessageText.Text -eq $message) 'Message content changed'
             $footer=$form.AcceptButton.Parent
             $links=$form.Controls.Find('GitHubLink',$true)
-            if($kind -eq 'OK') {
+            $logo=$form.Controls['AboutIcon']
+            $expectedIcon=if($kind -eq 'RetryCancel') {'Refresh'} else {'Confirm'}
+            Assert ($icon.GetValue($form.AcceptButton).ToString() -eq $expectedIcon) "Missing $expectedIcon icon in $scenario"
+            if($scenario -eq 'About') {
+                $title=$form.Controls | Where-Object Text -eq 'HDR Control'
+                Assert ($logo.Width -ge 48*$scale -and $logo.Width -eq $logo.Height -and $logo.Right -lt $title.Left -and
+                    $logo.Top -eq $title.Top -and $logo.Bottom -eq $title.Bottom -and $logo.Bottom -lt $form.MessageText.Parent.Parent.Top) "About icon must fit beside the heading at scale $scale"
                 $label=$form.Controls.Find('VersionLabel',$true)[0]
                 Assert ($label.Text -eq "Version: $version") 'About version is missing'
                 $update=$form.CheckUpdates
                 $daily=$form.AutoCheckUpdates
+                Assert ($icon.GetValue($update).ToString() -eq 'Update') 'About must show the update icon'
+                $busy=[Windows.Forms.TextRenderer]::MeasureText('Checking for updates...',$update.Font,[Drawing.Size]::Empty,[Windows.Forms.TextFormatFlags]'SingleLine,NoPadding')
+                Assert ($busy.Width + 34*$scale -le $update.ClientSize.Width) "Checking for updates and its icon must fit at scale $scale"
                 Assert ($daily.Left -ge $update.Right -and $daily.Right -le $form.AcceptButton.Left -and $daily.Top -eq $update.Top -and
                     $daily.Width -ge ([Windows.Forms.TextRenderer]::MeasureText($daily.Text,$daily.Font).Width + 32*$scale)) 'Daily update checkbox must fit beside the update button'
                 Assert ($update.Parent -eq $footer -and $footer.Bottom -eq $form.ClientSize.Height -and $update.Left -eq $footer.Padding.Left -and $update.Top -eq $form.AcceptButton.Top -and $update.Right -lt $form.AcceptButton.Left) 'Update button should sit at the bottom left, aligned with OK'
@@ -30,28 +40,21 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
                 $status=$form.Controls.Find('UpdateStatus',$true)[0]
                 Assert ($status.TextAlign -eq 'MiddleLeft') 'Update confirmation text must be left aligned'
                 $size=$status.GetPreferredSize([Drawing.Size]::Empty)
-                $lastCheck=$form.Controls.Find('LastUpdateCheck',$true)[0]
-                Assert ($status.Parent -eq $footer -and $status.Left -eq $update.Left -and $status.Bottom -le $lastCheck.Top -and $status.Width -ge $size.Width -and $status.Height -ge $size.Height) 'Update confirmation must fit above Last checked, aligned to the update button'
+                Assert ($footer.RowCount -eq 2 -and $status.Parent -eq $footer -and $status.Left -eq $update.Left -and $status.Bottom -eq $update.Top -and $status.Width -ge $size.Width -and $status.Height -ge $size.Height) 'Update confirmation must fit directly above the update button'
                 $form.SetUpToDate($false)
                 Assert ($status.Text -eq '') 'A new check should clear the previous result'
-                $lastCheck=$form.Controls.Find('LastUpdateCheck',$true)[0]
-                Assert ($lastCheck.Text -eq 'Last checked: Never') 'An unknown check time must not invent a date'
-                $checkedAt=[DateTimeOffset]::Parse('2026-11-04T09:15:00+00:00')
-                $form.SetLastUpdateCheck($checkedAt.ToString('o'))
-                Assert ($lastCheck.Text -eq ('Last checked: '+$checkedAt.ToLocalTime().ToString('g'))) 'Check timestamp must use the local date and time'
-                $size=[Windows.Forms.TextRenderer]::MeasureText($lastCheck.Text,$lastCheck.Font)
-                Assert ($lastCheck.Left -eq $update.Left -and $lastCheck.TextAlign -eq 'MiddleLeft' -and $lastCheck.Bottom -le $update.Top -and $lastCheck.Width -ge $size.Width -and $lastCheck.Height -ge $size.Height) 'Last check time must fit above the update button aligned to its left edge'
-                $form.SetLastUpdateCheck('invalid')
-                Assert ($lastCheck.Text -eq 'Last checked: Never') 'Invalid saved timestamps must be ignored'
-                $form.SetLastUpdateCheck($checkedAt.ToString('o'))
                 Assert ($links.Count -eq 1 -and $links[0].TabStop -and $links[0].AccessibleRole -eq 'Link') 'About needs a keyboard-accessible GitHub link'
+                Assert ($form.ActiveControl -eq $form.AcceptButton) 'About should open with focus on OK'
                 Assert ($links[0].Top -ge $form.MessageText.Bottom) 'GitHub link overlaps About text'
-            } else { Assert ($links.Count -eq 0) 'Unexpected GitHub link outside About' }
+            } else { Assert ($links.Count -eq 0 -and $null -eq $logo) 'Unexpected GitHub link or app logo outside About' }
             foreach($button in $footer.Controls) {
+                if($button -is [LocalHdrMenu.DialogButton] -and $button.DialogResult -in 'No','Cancel') {
+                    Assert ($icon.GetValue($button).ToString() -eq 'Close') "Missing Close icon on $($button.Text) in $kind"
+                }
                 Assert ($button.Right -le $footer.ClientSize.Width -and $button.Bottom -le $footer.ClientSize.Height) 'Message button clipped at scaled size'
             }
             Assert ($form.MessageText.Width -le $form.MessageText.Parent.ClientSize.Width) 'Message text exceeds body width'
-            if($OutputDirectory -and $scale -eq 1.0 -and $kind -eq 'OK') {
+            if($OutputDirectory -and $scale -eq 1.0 -and $scenario -eq 'About') {
                 $form.SetUpToDate($true)
                 $bitmap=[Drawing.Bitmap]::new($form.Width,$form.Height)
                 try {$form.DrawToBitmap($bitmap,[Drawing.Rectangle]::new(0,0,$form.Width,$form.Height)); $bitmap.Save((Join-Path $OutputDirectory 'MessageForm.png'))}

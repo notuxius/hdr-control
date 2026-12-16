@@ -69,9 +69,12 @@ foreach ($scale in @(1.0,1.25,1.5,2.0)) {
                     Assert (!$script:tabClicked) 'Selected tab must ignore clicks'
                     [Windows.Forms.Application]::DoEvents(); $form.PerformLayout()
                     Check-Controls $form ($name+' page '+$page+' at '+$scale)
+                    Assert ($tabs.Left -eq 0 -and $tabs.Width -eq $form.ClientSize.Width -and $tabs.TabPages[$page].Top -eq $headers[$page].Bottom) "Extra padding around $name tab $page at scale $scale"
                     Assert (@($tabs.TabPages | Where-Object Visible).Count -eq 1) 'Navigation must show exactly one page'
                     if($name -eq 'ProfileSettingsForm' -and $page -eq 0) {
                         $grid=$form.Monitors
+                        Assert ($form.ExitPolicy.Right -eq $grid.Parent.ClientSize.Width) "Exit policy must reach the right edge at scale $scale"
+                        Assert ($grid.Left -eq 0 -and $grid.Width -eq $grid.Parent.ClientSize.Width -and $grid.Bottom -eq $grid.Parent.ClientSize.Height) "Monitor grid must fill the remaining space at scale $scale"
                         $grid.CurrentCell=$grid.Rows[0].Cells['Alias']
                         [void]$grid.Focus()
                         $savedBounds=Get-AliasTextBounds $grid $grid.CurrentCell.InheritedStyle.SelectionForeColor
@@ -88,6 +91,14 @@ foreach ($scale in @(1.0,1.25,1.5,2.0)) {
                     if($name -eq 'ProfileSettingsForm' -and $page -gt 0) {
                         $list=if($page -eq 1) { $form.Presets } else { $form.Shortcuts }
                         $listName=$tabs.TabPages[$page].Text
+                        Assert ($list.Left -eq 0 -and $list.Top -eq 0 -and $list.Width -eq $list.Parent.ClientSize.Width) "$listName must fill its tab width at scale $scale"
+                        if($scale -eq 1) {
+                            $original=$list.ClientSize
+                            $form.Width+=160
+                            $form.Width-=160
+                            [Windows.Forms.Application]::DoEvents()
+                            Assert ($list.ClientSize -eq $original) "$listName retained a scrollbar after shrinking the window"
+                        }
                         foreach($count in @(1,80,0)) {
                             $list.BeginUpdate()
                             $list.Items.Clear()

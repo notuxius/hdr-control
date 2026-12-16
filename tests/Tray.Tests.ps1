@@ -101,7 +101,7 @@ try {
         $script:hdrTray.SettingsWindow=$null
     }
     $about=$script:hdrTray.AboutWindow
-    Assert ($about.Controls.Find('LastUpdateCheck',$true)[0].Text -eq ('Last checked: '+$savedLastCheck.ToLocalTime().ToString('g'))) 'About must restore the last successful update check across restarts'
+    Assert ($about.Controls.Find('LastUpdateCheck',$true).Count -eq 0) 'About must omit the saved update timestamp'
     $clickUpdate=[EventHandler]{ $this.CheckUpdates.PerformClick(); $this.AcceptButton.PerformClick() }
     $about.add_Shown($clickUpdate)
     $script:hdrTray.About.PerformClick()
@@ -143,7 +143,6 @@ try {
         $lastCheck=[string][Microsoft.Win32.Registry]::GetValue($script:hdrUpdateSettingsKey,'LastUpdateCheckUtc','')
         if ($case -in 'current','newer','older','none') {
             Assert ([Math]::Abs(([DateTimeOffset]::Parse($lastCheck)-[DateTimeOffset]::UtcNow).TotalSeconds) -lt 5) 'A successful check must save its completion time'
-            Assert ($about.Controls.Find('LastUpdateCheck',$true)[0].Text -eq ('Last checked: '+[DateTimeOffset]::Parse($lastCheck).ToLocalTime().ToString('g'))) 'A completed check must refresh the visible timestamp'
         } else { Assert ($lastCheck -eq $savedLastCheck.ToString('o')) 'A failed or invalid check must preserve the last successful timestamp' }
         Assert ($null -eq $script:hdrTray.UpdateCheck -and $script:hdrTray.CheckUpdates.Enabled) 'Update check must restore the About button'
         $expected = switch ($case) { 'current' {'latest version'} 'older' {'latest version'} 'newer' {'newer version is available: 1.10.0'} 'none' {'No newer version'} default {'Could not check'} }

@@ -8,6 +8,13 @@ using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
 public static class DropdownProbe {
+    sealed class OpeningProbe : System.Windows.Forms.NativeWindow {
+        internal bool Printed;
+        protected override void WndProc(ref System.Windows.Forms.Message message) {
+            if(message.Msg==0x317) Printed=true; // The native slide captures the list with WM_PRINT.
+            base.WndProc(ref message);
+        }
+    }
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct Info { public int Size; public Rect Item,Button; public int State; public IntPtr Combo,Edit,List; }
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wparam,IntPtr lparam);
@@ -27,6 +34,14 @@ public static class DropdownProbe {
         if(!GetComboBoxInfo(window,ref info)) throw new Exception("Cannot find dropdown");
         return info.List;
     }
+    public static bool OpenWithoutSlide(System.Windows.Forms.ComboBox box) {
+        var probe=new OpeningProbe();
+        probe.AssignHandle(Popup(box.Handle));
+        try {
+            box.DroppedDown=true;
+            return box.DroppedDown && !probe.Printed;
+        } finally { probe.ReleaseHandle(); }
+    }
     public static bool HasDarkFrame(IntPtr window) {
         var list=Popup(window);
         return (GetWindowLong(list,-16)&0x00800000)==0 && (GetWindowLong(list,-20)&0x00000200)==0;
@@ -40,7 +55,7 @@ public static class DropdownProbe {
                 PtInRegion(region,(rect.Right-rect.Left)/2,(rect.Bottom-rect.Top)/2);
         } finally { DeleteObject(region); }
     }
-    public static bool HasJoinedFrame(IntPtr window,bool above,Color surface) {
+    public static bool HasJoinedFrame(IntPtr window,bool above,Color surface,Color accent) {
         var list=Popup(window); Rect field,popup;
         GetWindowRect(window,out field); GetWindowRect(list,out popup);
         if(popup.Left!=field.Left || popup.Right!=field.Right || (above?popup.Bottom!=field.Top:popup.Top!=field.Bottom))
@@ -49,17 +64,24 @@ public static class DropdownProbe {
         int popupSeam=above?height-1:0,outerEdge=above?0:height-1;
         var region=CreateRectRgn(0,0,0,0);
         try {
-            if(GetWindowRgn(list,region)==0 || !PtInRegion(region,2,popupSeam) || !PtInRegion(region,width-3,popupSeam) ||
+            if(GetWindowRgn(list,region)==0 || !PtInRegion(region,0,popupSeam) || !PtInRegion(region,width-1,popupSeam) ||
+                !PtInRegion(region,width/2,outerEdge) ||
                 PtInRegion(region,0,outerEdge) || PtInRegion(region,width-1,outerEdge)) return false;
         } finally { DeleteObject(region); }
         using(var fieldImage=Print(window,field))
         using(var listImage=Print(list,popup)) {
             int fieldSeam=above?0:fieldImage.Height-1;
             int color=surface.ToArgb();
-            foreach(int x in new[]{2,width/2,width-3}) {
+            foreach(int x in new[]{1,width/2,width-2}) {
                 if(fieldImage.GetPixel(x,fieldSeam).ToArgb()!=color || listImage.GetPixel(x,popupSeam).ToArgb()!=color)
                     return false;
             }
+            foreach(int x in new[]{0,width-1}) {
+                if(fieldImage.GetPixel(x,fieldSeam).ToArgb()!=accent.ToArgb() || listImage.GetPixel(x,popupSeam).ToArgb()!=accent.ToArgb())
+                    return false;
+            }
+            if(fieldImage.GetPixel(width/2,above?fieldImage.Height-1:0).ToArgb()!=accent.ToArgb() ||
+                listImage.GetPixel(width/2,outerEdge).ToArgb()!=accent.ToArgb()) return false;
             return true;
         }
     }
@@ -103,7 +125,7 @@ public static class DropdownProbe {
         }
     }
 }
-'@ -ReferencedAssemblies System.Drawing
+'@ -ReferencedAssemblies System.Drawing,System.Windows.Forms
 [Windows.Forms.Application]::EnableVisualStyles()
 function Assert($condition,$message) { if(-not $condition) { throw $message } }
 if($OutputDirectory) { [void][IO.Directory]::CreateDirectory($OutputDirectory) }
@@ -115,18 +137,25 @@ function Test-JoinedFrame($scale) {
         $combo=[LocalHdrMenu.DialogComboBox]::new()
         $combo.Font=[Drawing.Font]::new('Segoe UI',[single](10*$scale))
         $combo.SetBounds(16,8,240,32)
-        $combo.Items.AddRange(@('One','Two','Three','Four','Five','Six'))
-        $combo.SelectedIndex=0
         $form.Controls.Add($combo)
         $area=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-        foreach($above in @($false,$true,$false)) {
-            $top=if($above) { $area.Bottom-$form.Height-8 } else { $area.Top+8 }
-            $form.Location=[Drawing.Point]::new($area.Left+32,$top)
-            $form.Show()
-            $combo.DroppedDown=$true; [Windows.Forms.Application]::DoEvents()
-            Assert ([DropdownProbe]::HasJoinedFrame($combo.Handle,$above,[LocalHdrMenu.DialogTheme]::Surface)) "Popup frame has a seam at scale $scale (opens upward: $above)"
-            [DropdownProbe]::Key($combo.Handle,27)
-            Assert (-not $combo.DroppedDown -and $combo.SelectedIndex -eq 0) 'Escape did not close the joined popup and keep the selection'
+        foreach($count in @(1,6,20)) {
+            $combo.Items.Clear()
+            $combo.Items.AddRange(@(1..$count | ForEach-Object { "Option $_" }))
+            $combo.SelectedIndex=0
+            foreach($above in @($false,$true)) {
+                $form.Location=[Drawing.Point]::new($area.Left+32,$area.Top+8)
+                $form.Show()
+                if($above) {
+                    $field=$combo.RectangleToScreen($combo.ClientRectangle)
+                    $form.Top+=$area.Bottom-$field.Bottom-3
+                }
+                Assert ([DropdownProbe]::OpenWithoutSlide($combo)) "Popup slid open at scale $scale (items: $count, opens upward: $above)"
+                [Windows.Forms.Application]::DoEvents()
+                Assert ([DropdownProbe]::HasJoinedFrame($combo.Handle,$above,[LocalHdrMenu.DialogTheme]::Surface,[LocalHdrMenu.DialogTheme]::Accent)) "Uneven dropdown border or seam at scale $scale (items: $count, opens upward: $above)"
+                [DropdownProbe]::Key($combo.Handle,27)
+                Assert (-not $combo.DroppedDown -and $combo.SelectedIndex -eq 0) 'Escape did not close the joined popup and keep the selection'
+            }
         }
     } finally { $form.Dispose() }
 }
@@ -162,6 +191,18 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         }
         [DropdownProbe]::Key($form.Action.Handle,27); [Windows.Forms.Application]::DoEvents()
         Assert (-not $form.Action.DroppedDown -and $form.Action.SelectedIndex -eq 1) 'Escape must keep the original selection after hover'
+        $script:selectionChanges=0
+        $form.Action.add_SelectedIndexChanged({$script:selectionChanges++})
+        $form.Action.DroppedDown=$true
+        [DropdownProbe]::Key($form.Action.Handle,35)
+        Assert ($script:selectionChanges -eq 0 -and -not $form.Preset.Enabled) 'Keyboard preview applied an action before confirmation'
+        [DropdownProbe]::Key($form.Action.Handle,27)
+        Assert ($form.Action.SelectedIndex -eq 1 -and $script:selectionChanges -eq 0) 'Escape applied a keyboard preview'
+        $form.Action.DroppedDown=$true
+        [DropdownProbe]::Key($form.Action.Handle,35)
+        [DropdownProbe]::Key($form.Action.Handle,13)
+        Assert ($form.Preset.Enabled -and $script:selectionChanges -eq 1) 'Enter must apply the preview exactly once'
+        $form.Action.SelectedIndex=1
         $form.Action.DroppedDown=$true; [Windows.Forms.Application]::DoEvents()
         [DropdownProbe]::PointAt($form.Action.Handle,3,$form.Action.ItemHeight,$true)
         Assert ($form.Preset.Enabled -and -not $form.Targets.Enabled) 'Preset action did not update dependent controls'
@@ -189,4 +230,4 @@ try {
     $form.RefreshAvailability($true,$false,'')
     Assert ($form.NightLightSettings.Visible -and [LocalHdrMenu.MonitorBrightness]::Capture($form).Mode -eq 'NightLight') 'Hovering changed the displayed or autosaved switching mode'
 } finally { $form.Dispose() }
-'PASS: joined frames above and below the field, dark animation buffers, hover, checkmarks, scrolling and mouse/keyboard selection at 100-200% scale, and brightness mode during hover.'
+'PASS: instant joined popups above and below the field, dark buffers, selection previews and commits, scrolling, and brightness mode during hover at 100-200% scale.'

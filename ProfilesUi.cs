@@ -126,7 +126,7 @@ namespace LocalHdrMenu {
         public static void Theme(Control control) { DialogTheme.Apply(control); }
         public static Label Label(string text,int x,int y,int width=190) { return new Label {Text=text,Bounds=new Rectangle(x,y,width,26)}; }
         internal static Button Button(string text,ButtonIcon icon,int x,int y,int width=105) {
-            return new DialogButton(icon) {Text=text,Bounds=new Rectangle(x,y,width,36),Primary=icon==ButtonIcon.Save};
+            return new DialogButton(icon) {Text=text,Bounds=new Rectangle(x,y,width,36)};
         }
         public static DataGridView Grid(int x,int y,int width,int height) {
             return new DataGridView {Bounds=new Rectangle(x,y,width,height),Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right,
@@ -138,7 +138,7 @@ namespace LocalHdrMenu {
         public readonly DialogTextInput Executable=new DialogTextInput(), ExactPath=new DialogTextInput(), LaunchPath=new DialogTextInput(), Arguments=new DialogTextInput(), WorkingDirectory=new DialogTextInput();
         public readonly CheckBox RuleEnabled=new DialogCheckBox();
         public readonly DialogNumberInput StartDelay=new DialogNumberInput(), ExitDelay=new DialogNumberInput();
-        public readonly ComboBox ExitPolicy=new DialogComboBox();
+        public readonly DialogComboBox ExitPolicy=new DialogComboBox();
         public readonly CheckedListBox Targets=new DialogCheckedListBox();
         public readonly Button SaveButton;
         public GameRuleForm() {
@@ -411,7 +411,7 @@ namespace LocalHdrMenu {
                 if(setSize) DataGridView.EditingControl.Height=lineHeight;
             }
         }
-        public readonly ComboBox ExitPolicy=new DialogComboBox();
+        public readonly DialogComboBox ExitPolicy=new DialogComboBox();
         public readonly DataGridView Monitors;
         public readonly ListView Presets=new DialogListView(),Shortcuts=new DialogListView();
         public readonly Button NewPreset,EditPreset,DeletePreset,NewShortcut,EditShortcut,DeleteShortcut;
@@ -430,33 +430,40 @@ namespace LocalHdrMenu {
         internal ProfileSettingsForm(Panel footer) {
             ProfileUi.Initialize(this,"Profiles and shortcuts",880,footer==null?660:660-SettingsFooterHeight);
             DialogTheme.AddSettingsHeader(this,Text,"Choose what happens after a game exits, name your monitors, and manage presets and keyboard shortcuts.");
-            var tabs=new DialogTabs {Bounds=new Rectangle(24,116,832,470),Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right};
+            var tabs=new DialogTabs {Bounds=new Rectangle(0,80,ClientSize.Width,660-SettingsFooterHeight-80),Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right};
             var general=new DialogTabs.Page("Automation and monitors",ButtonIcon.Monitor);
             var presets=new DialogTabs.Page("Presets",ButtonIcon.List);
             var shortcuts=new DialogTabs.Page("Keyboard shortcuts",ButtonIcon.Keyboard);
             tabs.TabPages.AddRange(new Panel[]{general,presets,shortcuts});
-            general.Controls.Add(ProfileUi.Label("Default after game exit",16,20,230)); ExitPolicy.SetBounds(260,18,460,28);
+            general.Controls.Add(ProfileUi.Label("Default after game exit",0,14,230));
+            ExitPolicy.SetBounds(244,6,general.ClientSize.Width-244,28);
+            ExitPolicy.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
             ExitPolicy.DropDownStyle=ComboBoxStyle.DropDownList; ExitPolicy.Items.AddRange(new object[]{"Return to SDR","Restore previous state"});
-            var note=ProfileUi.Label("Manual changes take precedence until the relevant game session ends.\r\nMonitor aliases appear in the tray and editors. Disconnected monitors keep their saved settings.",16,62,710); note.Height=60; general.Controls.Add(note);
-            Monitors=ProfileUi.Grid(16,135,710,260);
+            var note=ProfileUi.Label("Manual changes take precedence until the relevant game session ends.\r\nMonitor aliases appear in the tray and editors. Disconnected monitors keep their saved settings.",0,50,general.ClientSize.Width);
+            note.Height=60; note.Anchor=ExitPolicy.Anchor; general.Controls.Add(note);
+            Monitors=ProfileUi.Grid(0,117,general.ClientSize.Width,general.ClientSize.Height-117);
             Monitors.Columns.Add(new DataGridViewTextBoxColumn{Name="Monitor",HeaderText="Monitor",ReadOnly=true});
             Monitors.Columns.Add(new DataGridViewTextBoxColumn{CellTemplate=new AliasCell(),Name="Alias",HeaderText="Alias",MaxInputLength=80});
             Monitors.EditingControlShowing+=SetAliasEditorFont;
             Monitors.CellBeginEdit+=delegate { Application.AddMessageFilter(this); };
             Monitors.CellEndEdit+=delegate { Application.RemoveMessageFilter(this); };
             general.Controls.AddRange(new Control[]{ExitPolicy,Monitors});
+            general.Layout+=delegate { ExitPolicy.Width=general.ClientSize.Width-ExitPolicy.Left; };
+            int buttonsTop=presets.ClientSize.Height-36;
             foreach(ListView list in new ListView[]{Presets,Shortcuts}) {
-                list.SetBounds(16,16,710,365); list.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+                list.SetBounds(0,0,presets.ClientSize.Width,buttonsTop-SettingsMargin); list.Anchor=tabs.Anchor;
                 list.View=View.Details; list.FullRowSelect=true; list.MultiSelect=false; list.HideSelection=false; list.Columns.Add("Name",680);
             }
-            NewPreset=ProfileUi.Button("New...",ButtonIcon.Add,16,408); EditPreset=ProfileUi.Button("Edit...",ButtonIcon.Edit,131,408); DeletePreset=ProfileUi.Button("Delete",ButtonIcon.Delete,246,408);
+            NewPreset=ProfileUi.Button("New...",ButtonIcon.Add,0,buttonsTop); EditPreset=ProfileUi.Button("Edit...",ButtonIcon.Edit,115,buttonsTop); DeletePreset=ProfileUi.Button("Delete",ButtonIcon.Delete,230,buttonsTop);
+            NewShortcut=ProfileUi.Button("New...",ButtonIcon.Add,0,buttonsTop); EditShortcut=ProfileUi.Button("Edit...",ButtonIcon.Edit,115,buttonsTop); DeleteShortcut=ProfileUi.Button("Delete",ButtonIcon.Delete,230,buttonsTop);
+            foreach(var button in new[]{NewPreset,EditPreset,DeletePreset,NewShortcut,EditShortcut,DeleteShortcut})
+                button.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
             presets.Controls.AddRange(new Control[]{Presets,NewPreset,EditPreset,DeletePreset});
-            NewShortcut=ProfileUi.Button("New...",ButtonIcon.Add,16,408); EditShortcut=ProfileUi.Button("Edit...",ButtonIcon.Edit,131,408); DeleteShortcut=ProfileUi.Button("Delete",ButtonIcon.Delete,246,408);
             shortcuts.Controls.AddRange(new Control[]{Shortcuts,NewShortcut,EditShortcut,DeleteShortcut});
             if(footer==null) footer=CreateSettingsFooter();
-            CopyDiagnosticsButton=ProfileUi.Button("Copy diagnostics",ButtonIcon.Copy,24,12,180);
+            CopyDiagnosticsButton=ProfileUi.Button("Copy diagnostics",ButtonIcon.Copy,0,SettingsMargin,180);
             CopyDiagnosticsButton.Height=38;
-            diagnosticsStatus=DialogTheme.Caption("",220,CopyDiagnosticsButton.Top,300,CopyDiagnosticsButton.Height);
+            diagnosticsStatus=DialogTheme.Caption("",CopyDiagnosticsButton.Right+16,CopyDiagnosticsButton.Top,300,CopyDiagnosticsButton.Height);
             diagnosticsStatus.TextAlign=ContentAlignment.MiddleLeft;
             diagnosticsStatus.UseCompatibleTextRendering=false;
             footer.Controls.AddRange(new Control[]{CopyDiagnosticsButton,diagnosticsStatus});
@@ -464,10 +471,6 @@ namespace LocalHdrMenu {
             diagnosticsTimer.Interval=3000;
             diagnosticsTimer.Tick+=delegate { SetDiagnosticsCopied(false); };
             Controls.Add(tabs); ProfileUi.Theme(this);
-            Load+=delegate { LayoutEditors(); };
-            SizeChanged+=delegate { LayoutEditors(); };
-            tabs.SizeChanged+=delegate { LayoutEditors(); };
-            tabs.SelectedIndexChanged+=delegate { LayoutEditors(); };
         }
         void SetAliasEditorFont(object sender,DataGridViewEditingControlShowingEventArgs e) {
             // Let the cell reserve the whole rendered line, including descenders.
@@ -501,18 +504,6 @@ namespace LocalHdrMenu {
             if(disposing) { Application.RemoveMessageFilter(this); diagnosticsTimer.Dispose(); }
             base.Dispose(disposing);
             if(disposing && aliasEditorFont!=null) { aliasEditorFont.Dispose(); aliasEditorFont=null; }
-        }
-        void LayoutEditors() {
-            if(Monitors==null || Monitors.Parent==null) return;
-            Func<int,int> px=value=>(int)Math.Round(value*ExitPolicy.Top/18.0);
-            var area=Monitors.Parent.ClientSize;
-            Monitors.SetBounds(px(16),px(135),Math.Max(px(300),area.Width-px(32)),Math.Max(px(100),area.Height-px(151)));
-            foreach(ListView list in new ListView[]{Presets,Shortcuts}) {
-                if(list.Parent!=null) { var size=list.Parent.ClientSize; list.SetBounds(px(16),px(16),Math.Max(px(300),size.Width-px(32)),Math.Max(px(100),size.Height-px(100))); }
-            }
-            var p=Presets.Parent.ClientSize; var s=Shortcuts.Parent.ClientSize;
-            NewPreset.Top=EditPreset.Top=DeletePreset.Top=p.Height-px(54);
-            NewShortcut.Top=EditShortcut.Top=DeleteShortcut.Top=s.Height-px(54);
         }
         public void AddMonitor(MonitorAlias monitor) {
             string name=String.IsNullOrEmpty(monitor.ModelName) ? "Monitor "+monitor.Key.Substring(0,8) : monitor.ModelName;
@@ -557,7 +548,7 @@ namespace LocalHdrMenu {
         int revision;
         internal TabSaveStatus(Form page) {
             Name="SaveStatus";
-            SetBounds(page.ClientSize.Width-144,24,120,30);
+            SetBounds(page.ClientSize.Width-120,4,120,30);
             Anchor=AnchorStyles.Top|AnchorStyles.Right;
             if(!SystemInformation.HighContrast) { ForeColor=DialogTheme.Muted; BackColor=page.BackColor; }
             page.Controls.Add(this);
@@ -767,10 +758,11 @@ namespace LocalHdrMenu {
             this.settingsKey=settingsKey;
             ProfileUi.Initialize(this,"HDR Control settings",904,664);
             MaximizeBox=false;
-            Padding=new Padding(12,12,12,0);
+            Padding=new Padding(SettingsMargin,SettingsMargin,SettingsMargin,0);
             footer=CreateSettingsFooter();
+            var close=(Control)CancelButton;
             var notifications=new DialogCheckBox {Name=NotificationsValue,Text="Show notifications",Checked=NotificationsEnabled(settingsKey),
-                Bounds=new Rectangle(footer.ClientSize.Width-282,12,154,38),Anchor=AnchorStyles.Top|AnchorStyles.Right};
+                Bounds=new Rectangle(close.Left-158,close.Top,154,close.Height),Anchor=close.Anchor};
             StartWithWindows.SetBounds(notifications.Left-166,notifications.Top,164,notifications.Height);
             StartWithWindows.Anchor=notifications.Anchor;
             StartWithWindows.Click+=delegate {
@@ -789,7 +781,7 @@ namespace LocalHdrMenu {
             };
             var actionSpace=new Size(StartWithWindows.Left,footer.Height);
             var brightnessActions=new Panel {Size=actionSpace,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right,TabIndex=0};
-            enableHdr.Bounds=disableHdr.Bounds=new Rectangle(24,notifications.Top,122,notifications.Height);
+            enableHdr.Bounds=disableHdr.Bounds=new Rectangle(0,notifications.Top,122,notifications.Height);
             int statusLeft=enableHdr.Right+12;
             hdrStatus.SetBounds(statusLeft,notifications.Top,actionSpace.Width-statusLeft-8,notifications.Height);
             hdrProfileCaption.SetBounds(statusLeft,0,hdrStatus.Width,hdrStatus.Top+hdrStatus.Height/2);
@@ -800,7 +792,7 @@ namespace LocalHdrMenu {
             profileActions.TabIndex=0;
             StartWithWindows.TabIndex=1;
             notifications.TabIndex=2;
-            ((Control)CancelButton).TabIndex=3;
+            close.TabIndex=3;
             footer.Controls.AddRange(new Control[]{brightnessActions,gameActions,profileActions,StartWithWindows,notifications});
             Games=new GameListsForm(gameActions,settingsKey); Profiles=new ProfileSettingsForm(profileActions);
             GameSaveStatus=new TabSaveStatus(Games); ProfileSaveStatus=new TabSaveStatus(Profiles);
@@ -826,16 +818,17 @@ namespace LocalHdrMenu {
             var games=new DialogTabs.Page("Game lists",ButtonIcon.Game);
             var profiles=new DialogTabs.Page("Profiles and shortcuts",ButtonIcon.Equalizer);
             Sections.TabPages.AddRange(new Panel[]{brightness,games,profiles});
-            var displayBar=new Panel {Dock=DockStyle.Top,Height=100,Width=896};
+            var displayBar=new Panel {Dock=DockStyle.Top,Height=80,Width=brightness.ClientSize.Width};
             DialogTheme.AddSettingsHeader(displayBar,brightness.Text,"Adjust SDR content brightness and scheduling for the selected HDR display.");
-            var displayLabel=ProfileUi.Label("Display",456,28,70);
+            DisplayPicker.SetBounds(displayBar.Width-338,6,338,34);
+            var displayLabel=ProfileUi.Label("Display",DisplayPicker.Left-78,14,70);
             displayLabel.Anchor=AnchorStyles.Top|AnchorStyles.Right;
             displayBar.Controls.Add(displayLabel);
             DisplayPicker.DropDownStyle=ComboBoxStyle.DropDownList;
             DisplayPicker.AccessibleName="Display for SDR brightness";
-            DisplayPicker.SetBounds(534,20,338,34);
             DisplayPicker.Anchor=AnchorStyles.Top|AnchorStyles.Right;
             displayBar.Controls.Add(DisplayPicker);
+            displayBar.Layout+=delegate { DisplayPicker.Left=displayBar.ClientSize.Width-DisplayPicker.Width; };
             brightnessBody.Controls.Add(empty);
             brightness.Controls.Add(brightnessBody); brightness.Controls.Add(displayBar);
             DialogTheme.Apply(this);
@@ -970,7 +963,7 @@ namespace LocalHdrMenu {
                 var monitor=(MonitorAlias)row.Tag;
                 monitors.Add(new MonitorAlias {Key=monitor.Key,ModelName=monitor.ModelName,Alias=Convert.ToString(row.Cells["Alias"].Value)});
             }
-            Request("SaveGeneral",new GeneralSettingsEdit {ExitPolicy=Profiles.ExitPolicy.SelectedIndex,Monitors=monitors.ToArray()});
+            Request("SaveGeneral",new GeneralSettingsEdit {ExitPolicy=Profiles.ExitPolicy.ValueIndex,Monitors=monitors.ToArray()});
         }
         void BindProfileButton(Button button,string action,ListView list) {
             button.Click+=delegate { Request(action,list.SelectedItems.Count==0 ? "" : (string)list.SelectedItems[0].Tag); };
@@ -999,7 +992,10 @@ namespace LocalHdrMenu {
                 var names=Array.ConvertAll(displays,d=>d.Name);
                 bool changed=DisplayPicker.Items.Count!=names.Length;
                 for(int i=0;!changed && i<names.Length;i++) changed=!Equals(DisplayPicker.Items[i],names[i]);
-                if(changed) { DisplayPicker.Items.Clear(); DisplayPicker.Items.AddRange(names); }
+                if(changed) {
+                    if(DisplayPicker.DroppedDown) DisplayPicker.DroppedDown=false;
+                    DisplayPicker.Items.Clear(); DisplayPicker.Items.AddRange(names);
+                }
             } finally { updatingPicker=false; }
             RefreshBrightness();
         }

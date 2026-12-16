@@ -1303,7 +1303,6 @@ function Start-HdrUpdateCheck([switch]$FromNotification, [switch]$Automatic) {
 
 function Save-HdrLastUpdateCheck {
     $utc = [DateTimeOffset]::UtcNow.ToString('o')
-    $script:hdrTray.AboutWindow.SetLastUpdateCheck($utc)
     try { [Microsoft.Win32.Registry]::SetValue($script:hdrUpdateSettingsKey,'LastUpdateCheckUtc',$utc) }
     catch { Write-HdrDiagnostic 'UPDATE' ('Could not save the last update check: ' + $_.Exception.Message) }
 }
@@ -1533,7 +1532,6 @@ function Initialize-HdrTray {
     $script:hdrTray.AppSettings.Name = 'AppSettings'
     Set-HdrAutomaticMenuState (Get-HdrAutomationPreference 'AutomaticHdr')
     $script:hdrTray.CheckUpdates = $script:hdrTray.AboutWindow.CheckUpdates
-    $script:hdrTray.AboutWindow.SetLastUpdateCheck([string][Microsoft.Win32.Registry]::GetValue($script:hdrUpdateSettingsKey,'LastUpdateCheckUtc',''))
     $autoCheck = $script:hdrTray.AboutWindow.AutoCheckUpdates
     $autoCheck.Checked = [Microsoft.Win32.Registry]::GetValue($script:hdrUpdateSettingsKey,'AutoCheckUpdates',0) -eq 1
     $nextCheck = [Microsoft.Win32.Registry]::GetValue($script:hdrUpdateSettingsKey,'NextUpdateCheck',0)

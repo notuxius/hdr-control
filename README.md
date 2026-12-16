@@ -1,6 +1,6 @@
 # HDR Control
 
-Current source version: **1.9.1**.
+Current source version: **1.9.3**.
 
 Control HDR, automate switching, and adjust SDR brightness on Windows. Formerly **HDR Context Menu**.
 
@@ -46,7 +46,6 @@ Both menus open centered above the tray icon, shifting inward near screen edges 
 - **About** shows the installed version and mouse controls. Select **Check for updates** to check for a stable release. If a newer version is available, click its Windows notification or select **Install update** in About to download and validate that version, run the installer, and restart the tray. Windows may request administrator approval. After a successful upgrade, HDR Control sends an **Update complete** notification with the installed version. An up-to-date notification opens About. Failed installations attempt to restore the previous version and retain startup preferences.
 - Select **Check daily for updates** in About to let the tray check automatically every 24 hours. It is off by default. The tray checks when first enabled and remembers the next check across restarts. If the tray was closed when a check was due, it checks when it next runs. Background checks notify you only when a newer release is available.
 - An available update adds a red dot to the tray icon, its version to the tooltip, and an **Update available** entry in the right-click menu that opens About. The badge survives restarts and temporary connection failures, and clears once that version is installed or a successful check confirms there is no newer release.
-- About shows **Last checked** near the update button, using your local date and time. It remembers the last successful manual or automatic check across restarts; failed checks leave that timestamp unchanged.
 - **Copy diagnostics**, at the bottom-left of **Profiles and shortcuts** on every tab, copies Windows/app versions, current display capabilities, and the last 80 local diagnostic events. A brief **Copied to clipboard** message confirms success.
 - **Exit**, which closes the helper. Automatic desktop label refresh also stops until the helper is restarted (at the next sign-in if startup is enabled).
 

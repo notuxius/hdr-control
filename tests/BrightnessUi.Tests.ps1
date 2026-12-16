@@ -214,6 +214,7 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
             $title=$header.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -eq $page.Text }
             $caption=$header.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Tag -eq 'muted' } | Sort-Object Top | Select-Object -First 1
             Assert ($title -and $caption) "Missing title or description on $($page.Text)"
+            Assert ($title.Left -eq 0 -and $caption.Left -eq 0 -and $caption.Width -eq $page.ClientSize.Width) "Inset header on $($page.Text) at scale $scale"
             $titleBounds=$title.RectangleToScreen($title.ClientRectangle)
             $captionBounds=$caption.RectangleToScreen($caption.ClientRectangle)
             if($i -eq 0) { $firstTitle=$titleBounds; $firstCaption=$captionBounds }
@@ -225,6 +226,7 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         }
         $settings.Sections.SelectedIndex=0
         $editor=$settings.Brightness
+        Assert ($settings.DisplayPicker.Right -eq $settings.DisplayPicker.Parent.ClientSize.Width -and $editor.HdrSettings.Parent.Right -eq $editor.Body.ClientSize.Width) "Brightness controls must reach the right edge at scale $scale"
         foreach ($mode in @('Custom schedule','Follow Windows Night Light','Sunrise & sunset (location)','Follow Windows Night Light','Manual')) {
             $editor.Switching.SelectedItem=$mode
             Assert ($editor.HdrSettings.Visible -and $editor.HdrSettings.Enabled -and $editor.HdrSettings.Text -eq 'Windows HDR settings') "Windows HDR settings missing in $mode"
@@ -300,6 +302,11 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         Assert ($status.Visible -and $enable.Visible -and $enable.Enabled -and -not $disable.Visible -and -not $profileCaption.Visible -and -not $profileLink.Visible) 'Only Enable HDR and the off status should be visible when HDR is off'
         Assert ($enable.Right -le $status.Left -and $status.Right -le $startup.Left) 'The off status should sit between Enable HDR and the checkboxes'
         Assert ($status.Top -eq $close.Top -and $enable.Top -eq $close.Top -and $enable.Bounds -eq $disable.Bounds) 'The HDR controls must align with Close and share one button position'
+        $margin=$settings.Padding.Top
+        Assert ($settings.ClientSize.Width-$footer.Left-$close.Right -eq $margin -and $footer.Height-$close.Bottom -eq $margin) "Close must match the top tab margin at scale $scale"
+        foreach($action in $enable,$settings.Games.UpdateCommunityButton,$settings.Profiles.CopyDiagnosticsButton) {
+            Assert ($footer.Left+$action.Parent.Left+$action.Left -eq $margin -and $action.Top -eq $close.Top) "Misaligned footer button '$($action.Text)' at scale $scale"
+        }
         foreach($tab in @(1,2)) {
             $settings.Sections.SelectedIndex=$tab
             Assert (-not $status.Visible -and -not $enable.Visible -and -not $disable.Visible) 'The HDR controls must stay on the brightness tab'
