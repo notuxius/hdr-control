@@ -6,6 +6,58 @@ Add-Type -Path @((Join-Path $repo 'TrayTheme.cs'),(Join-Path $repo 'ProfilesUi.c
 $source=[IO.File]::ReadAllText((Join-Path $repo 'HdrSdrMenu.ps1'))
 $native=[regex]::Match($source,"(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@").Groups[1].Value
 Add-Type -TypeDefinition $native
+Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public sealed class RepaintDuringMove : NativeWindow {
+    [DllImport("user32")] static extern bool RedrawWindow(IntPtr window,IntPtr rect,IntPtr region,uint flags);
+    [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32")] static extern bool GetWindowRect(IntPtr window,out Rect bounds);
+    [DllImport("user32")] static extern int GetWindowLong(IntPtr window,int index);
+    [DllImport("user32")] static extern IntPtr GetParent(IntPtr window);
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left,Top,Right,Bottom; }
+    [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr window,int attribute,out int value,int size);
+    public static bool Hidden(IntPtr window) {
+        int value;
+        if(DwmGetWindowAttribute(window,14,out value,4)<0) throw new Exception("Cannot query window cloak");
+        return value!=0;
+    }
+    public static bool CoversWindow(IntPtr window,Form owner) {
+        Rect bounds;
+        var client=owner.RectangleToScreen(owner.ClientRectangle);
+        const int styles=0x080800a0; // NOACTIVATE | LAYERED | TOOLWINDOW | TRANSPARENT
+        return GetParent(window)==IntPtr.Zero && (GetWindowLong(window,-16)&0x40000000)==0 &&
+            IsWindowVisible(window) && !Hidden(window) && Hidden(owner.Handle) &&
+            GetWindowRect(window,out bounds) && (GetWindowLong(window,-20)&styles)==styles &&
+            Rectangle.FromLTRB(bounds.Left,bounds.Top,bounds.Right,bounds.Bottom)==
+                Rectangle.FromLTRB(client.Left,owner.Top,client.Right,client.Bottom);
+    }
+    public int Requests;
+    protected override void WndProc(ref Message m) {
+        base.WndProc(ref m);
+        // Force a repaint before Windows commits the new origin.
+        if(m.Msg==0x83 && m.WParam!=IntPtr.Zero && RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0185))
+            Requests++;
+    }
+}
+public sealed class ResizeProbe : NativeWindow {
+    [DllImport("user32")] public static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wParam,IntPtr lParam);
+    public Control Content;
+    public Point WindowLocation;
+    public Size FrameSize;
+    public int Prints;
+    protected override void WndProc(ref Message m) {
+        if(m.Msg==0x317) { // WM_PRINT into the next frame
+            Prints++;
+            WindowLocation=Content.TopLevelControl.Location;
+            FrameSize=Content.Size;
+        }
+        base.WndProc(ref m);
+    }
+}
+'@
 function Assert($Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
 function Check-PanelBounds($Parent,$Scale) {
     foreach ($child in $Parent.Controls) {
@@ -117,6 +169,42 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         $expectedHeight=[Math]::Max($settings.MinimumSize.Height,[Math]::Min($initialHeight,$workHeight))
         Assert ($settings.Height -eq $expectedHeight) "Settings opened at height $($settings.Height), expected $expectedHeight at scale $scale"
         $close=$settings.CancelButton
+        if($scale -eq 1) {
+            # Finish the initial reveal offscreen before testing interactive resizing.
+            [Windows.Forms.Application]::DoEvents()
+            $settings.Refresh()
+            $bounds=$settings.Bounds
+            $closeBounds=$close.RectangleToScreen($close.ClientRectangle)
+            $probe=[ResizeProbe]::new()
+            $probe.Content=$settings.Sections.Parent
+            $initialSize=$probe.Content.Size
+            $repaint=[RepaintDuringMove]::new()
+            $layer=$settings.GetType().GetField('resizeLayer','Instance,NonPublic').GetValue($settings)
+            $probe.AssignHandle($settings.Brightness.Body.Handle)
+            [void][ResizeProbe]::SendMessage($settings.Handle,0x231,[IntPtr]0,[IntPtr]0) # WM_ENTERSIZEMOVE
+            try {
+                $repaint.AssignHandle($settings.Handle)
+                $steps=@([Drawing.Size]::new(240,0),[Drawing.Size]::new(120,0),
+                         [Drawing.Size]::new(120,112),[Drawing.Size]::new(120,120),
+                         [Drawing.Size]::new(120,60),[Drawing.Size]::Empty)
+                foreach($delta in $steps) {
+                    $repaint.Requests=0
+                    $probe.Prints=0
+                    $settings.SetBounds($bounds.Left-$delta.Width,$bounds.Top-$delta.Height,$bounds.Width+$delta.Width,$bounds.Height+$delta.Height)
+                    Assert ($repaint.Requests -gt 0) 'The test did not exercise a repaint before the window moved'
+                    Assert ($probe.Prints -gt 0 -and $probe.WindowLocation -eq $settings.Location) 'The live frame was not redrawn at the new window position'
+                    Assert ($probe.FrameSize -eq [Drawing.Size]::Add($initialSize,$delta)) 'The live brightness frame used stale dimensions'
+                    Assert ([RepaintDuringMove]::CoversWindow($layer.Handle,$settings)) 'The title bar and client must be presented as one window during a drag'
+                    Assert ([RepaintDuringMove]::IsWindowVisible($probe.Content.Handle) -and [RepaintDuringMove]::IsWindowVisible($close.Handle)) 'A resize left the page or footer unable to paint'
+                    Assert ($close.RectangleToScreen($close.ClientRectangle) -eq $closeBounds) 'Dragging the top or left edge moved the Close button'
+                }
+            } finally {
+                $repaint.ReleaseHandle()
+                [void][ResizeProbe]::SendMessage($settings.Handle,0x232,[IntPtr]0,[IntPtr]0) # WM_EXITSIZEMOVE
+                $probe.ReleaseHandle()
+            }
+            Assert ($layer.Handle -eq [IntPtr]::Zero -and -not [RepaintDuringMove]::Hidden($settings.Handle)) 'The live frame did not return control to Settings after the drag'
+        }
         $closeBounds=$close.RectangleToScreen($close.ClientRectangle)
         for($i=0;$i -lt $settings.Sections.TabPages.Count;$i++) {
             $settings.Sections.SelectedIndex=$i
@@ -205,9 +293,11 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         $status=$hdrActions.Controls | Where-Object Text -eq 'HDR is off.'
         $enable=$hdrActions.Controls | Where-Object Text -eq 'Enable HDR'
         $disable=$hdrActions.Controls | Where-Object Text -eq 'Disable HDR'
+        $profileCaption=$hdrActions.Controls | Where-Object Text -eq 'HDR profile:'
         $profileLink=$hdrActions.Controls | Where-Object { $_ -is [Windows.Forms.LinkLabel] }
+        $profileTip=$settings.GetType().GetField('hdrProfileTip','Instance,NonPublic').GetValue($settings)
         $startup=$footer.Controls['StartWithWindows']
-        Assert ($status.Visible -and $enable.Visible -and $enable.Enabled -and -not $disable.Visible -and -not $profileLink.Visible) 'Only Enable HDR and the off status should be visible when HDR is off'
+        Assert ($status.Visible -and $enable.Visible -and $enable.Enabled -and -not $disable.Visible -and -not $profileCaption.Visible -and -not $profileLink.Visible) 'Only Enable HDR and the off status should be visible when HDR is off'
         Assert ($enable.Right -le $status.Left -and $status.Right -le $startup.Left) 'The off status should sit between Enable HDR and the checkboxes'
         Assert ($status.Top -eq $close.Top -and $enable.Top -eq $close.Top -and $enable.Bounds -eq $disable.Bounds) 'The HDR controls must align with Close and share one button position'
         foreach($tab in @(1,2)) {
@@ -233,10 +323,17 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         $unavailable.HdrColorProfile='HDR Calibration'
         $settings.SetDisplays(@($unavailable))
         Assert ($value.AccessibleName -eq 'Manual brightness 70%' -and $editor.Slider.Enabled) 'Re-enabling HDR must restore the live level'
-        Assert ($profileLink.Visible -and $profileLink.Text -eq 'HDR profile: HDR Calibration' -and -not $status.Visible -and -not $enable.Visible -and $disable.Visible -and $disable.Enabled) 'HDR on must show its selected profile and only offer Disable HDR'
-        Assert ($profileLink.LinkArea.Start -eq 'HDR profile: '.Length -and $profileLink.LinkArea.Length -eq 'HDR Calibration'.Length) 'The selected profile name must be clickable'
+        Assert ($profileCaption.Visible -and $profileLink.Visible -and $profileLink.Text -eq 'HDR Calibration' -and -not $status.Visible -and -not $enable.Visible -and $disable.Visible -and $disable.Enabled) 'HDR on must show its selected profile and only offer Disable HDR'
+        Assert ($profileCaption.Bottom -le $profileLink.Top -and $profileCaption.Left -eq $profileLink.Left) 'Even a short profile name must appear below the caption'
+        Assert ($profileLink.TabStop -and $profileLink.LinkArea.Start -eq 0 -and $profileLink.LinkArea.Length -eq $profileLink.Text.Length) 'The selected profile name must be clickable'
+        Assert ($profileTip.GetToolTip($profileLink) -ceq $unavailable.HdrColorProfile) 'Hovering a short profile name must show its full name'
+        $unavailable.HdrColorProfile='HDR Calibration & Reference '+('Wide Gamut '*10)+'2026'
+        $settings.SetDisplays(@($unavailable))
+        Assert ($profileLink.AutoEllipsis -and $profileLink.Height -eq $profileLink.PreferredHeight -and $profileLink.Right -le $startup.Left) "A long profile must fit one line with an ellipsis at scale $scale"
+        Assert ($profileLink.Text -ceq $unavailable.HdrColorProfile -and $profileTip.GetToolTip($profileLink) -ceq $unavailable.HdrColorProfile) 'The link and tooltip must retain the full profile name'
         $unavailable.HdrColorProfile=$null
         $settings.SetDisplays(@($unavailable))
+        Assert (-not $profileCaption.Visible -and -not $profileTip.GetToolTip($profileLink)) 'Clearing the profile must hide its caption and remove its tooltip'
         Assert ($profileLink.Visible -and $profileLink.TabStop -and $profileLink.Text -eq 'No HDR profile selected' -and $profileLink.LinkArea.Start -eq 0 -and -not $status.Visible) 'HDR on without a profile must offer a keyboard-accessible link'
         Assert ($disable.Right -le $profileLink.Left -and $profileLink.Right -le $startup.Left -and $profileLink.Top -eq $close.Top) 'The no-profile link should sit beside Disable HDR'
         $linkSize=[Windows.Forms.TextRenderer]::MeasureText($profileLink.Text,$profileLink.Font,$profileLink.Size,[Windows.Forms.TextFormatFlags]::WordBreak)

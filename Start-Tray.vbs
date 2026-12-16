@@ -1,11 +1,12 @@
 Option Explicit
-Dim shell, files, launcher, programFiles
+Dim shell, files, launcher, folder
 Set shell = CreateObject("WScript.Shell")
 Set files = CreateObject("Scripting.FileSystemObject")
-programFiles = shell.ExpandEnvironmentStrings("%ProgramW6432%")
-If programFiles = "%ProgramW6432%" Then programFiles = shell.ExpandEnvironmentStrings("%ProgramFiles%")
-launcher = files.BuildPath(files.BuildPath(programFiles, "HDR Control"), "Toggle-HdrSdr.vbs")
-If Not files.FileExists(launcher) Then
+On Error Resume Next
+folder = shell.RegRead("HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\HdrContextMenu.Bootstrap\InstallLocation")
+On Error GoTo 0
+launcher = files.BuildPath(folder, "Toggle-HdrSdr.vbs")
+If Len(folder) = 0 Or Not files.FileExists(launcher) Then
     MsgBox "Install HDR Control first.", 48, "HDR Control"
     WScript.Quit 1
 End If

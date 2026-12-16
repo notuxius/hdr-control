@@ -6,10 +6,8 @@ folder = files.GetParentFolderName(WScript.ScriptFullName)
 script = files.BuildPath(folder, "HdrSdrMenu.ps1")
 ' Shortcuts made before the Program Files move still invoke the old launcher path.
 If Not files.FileExists(script) And StrComp(folder, shell.ExpandEnvironmentStrings("%ProgramData%\HdrSdrMenu"), vbTextCompare) = 0 Then
-    Dim programFiles
-    programFiles = shell.ExpandEnvironmentStrings("%ProgramW6432%")
-    If programFiles = "%ProgramW6432%" Then programFiles = shell.ExpandEnvironmentStrings("%ProgramFiles%")
-    script = files.BuildPath(files.BuildPath(programFiles, "HDR Control"), "HdrSdrMenu.ps1")
+    folder = shell.RegRead("HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\HdrContextMenu.Bootstrap\InstallLocation")
+    script = files.BuildPath(folder, "HdrSdrMenu.ps1")
 End If
 powershell = shell.ExpandEnvironmentStrings("%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe")
 action = "Toggle"

@@ -1,5 +1,8 @@
 # Shared by setup and the tray. Windows manages sign-in through this user's Startup folder.
+$hdrUninstallKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HdrContextMenu.Bootstrap'
 function Get-HdrProgramDirectory {
+    $entry = Get-ItemProperty -LiteralPath $hdrUninstallKey -ErrorAction SilentlyContinue
+    if ($entry.Owner -eq 'HdrSdrMenu.LocalScript.v1' -and $entry.InstallLocation) { return $entry.InstallLocation }
     $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
     return Join-Path $programFiles 'HDR Control'
 }
@@ -8,7 +11,8 @@ $hdrProgramDirectory = Get-HdrProgramDirectory
 $hdrSharedDirectory = Join-Path $env:ProgramData 'HdrSdrMenu'
 $hdrStateDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'HDR Control'
 $hdrStartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'HDR Control.lnk'
-$hdrLaunchTarget = Join-Path $hdrProgramDirectory 'HDR Control.exe'
+# Setup may write shortcuts for a new location while checking ownership at the old one.
+$hdrRegisteredTarget = Join-Path $hdrProgramDirectory 'HDR Control.exe'
 $hdrLaunchArguments = '--startup'
 $hdrStartupApproval = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'
 $hdrProtocolPath = 'HKCU:\Software\Classes\notuxius-hdr-control'
@@ -49,12 +53,12 @@ function Test-HdrStartupShortcut([switch]$Legacy) {
         $arguments='//NoLogo "{0}"' -f (Join-Path $hdrSharedDirectory 'Start-Tray.vbs')
         return $link.TargetPath -eq (Join-Path $env:SystemRoot 'System32\wscript.exe') -and $link.Arguments -eq $arguments
     }
-    return $link.TargetPath -eq $hdrLaunchTarget -and $link.Arguments -eq $hdrLaunchArguments
+    return $link.TargetPath -eq $hdrRegisteredTarget -and $link.Arguments -eq $hdrLaunchArguments
 }
 
 function Write-HdrLaunchShortcut([string]$Path) {
     $link=(New-Object -ComObject WScript.Shell).CreateShortcut($Path)
-    $link.TargetPath=$hdrLaunchTarget
+    $link.TargetPath=Join-Path $hdrProgramDirectory 'HDR Control.exe'
     $link.Arguments=$hdrLaunchArguments
     $link.WorkingDirectory=$hdrProgramDirectory
     $link.Description='HDR Control - HDR controls, automatic switching, and SDR brightness'

@@ -2,24 +2,25 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Install','Uninstall')][string]$Action = 'Install',
-    [string]$NilesoftPath = (Join-Path $env:SystemRoot 'nilesoft'),
+    [string]$NilesoftPath = "$env:SystemRoot\nilesoft",
+    [string]$InstallDir,
     [switch]$NoRestart,
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$UpdateVersion,
     [switch]$RequireUpgrade,
     [switch]$FunctionsOnly
 )
 $ErrorActionPreference = 'Stop'
+# An installer launched from PowerShell 7 can inherit modules incompatible with Windows PowerShell.
+if (-not $FunctionsOnly) { $env:PSModulePath = "$PSHOME\Modules" }
 . (Join-Path $PSScriptRoot 'HdrStartup.ps1')
-$installDir = Get-HdrProgramDirectory
-$programFiles = Split-Path $installDir
+$currentDir = $hdrProgramDirectory
 $dataDir = $hdrSharedDirectory
 $legacyStateDir = Join-Path $dataDir 'state'
 $stateDir = $hdrStateDirectory
 $localAppData = Split-Path $stateDir
 $backupRoot = Join-Path $env:ProgramData 'HDR Control'
 $backupDir = Join-Path $backupRoot 'backups'
-$installLocations = @($installDir,$dataDir)
-$launcher = Join-Path $installDir 'Toggle-HdrSdr.vbs'
+$installLocations = @($currentDir,$dataDir)
 $shortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'HDR Control.lnk'
 $legacyShortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'HDR Context Menu.lnk'
 $scriptHost = Join-Path $env:SystemRoot 'System32\wscript.exe'
@@ -27,7 +28,7 @@ $menuKey = 'HKCU:\Software\Classes\DesktopBackground\Shell\HdrToggle.LocalScript
 $oldKey = 'HKCU:\Software\Classes\DesktopBackground\Shell\HdrSdrToggle.LocalScript'
 $owner = 'HdrSdrMenu.LocalScript.v1'
 $aboutProtocol = 'HKCU:\Software\Classes\notuxius-hdr-control'
-$uninstallKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HdrContextMenu.Bootstrap'
+$uninstallKey = $hdrUninstallKey
 $preferencesKey = 'HKCU:\Software\HdrContextMenu'
 $importLine = "import 'imports/hdr-context-menu.nss'"
 $utf8 = New-Object Text.UTF8Encoding($true)
@@ -35,7 +36,7 @@ $powershell = Join-Path $PSHOME 'powershell.exe'
 function Test-HdrStartMenuShortcut([string]$Path) {
     if (-not [IO.File]::Exists($Path)) { return $false }
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)
-    if ($link.TargetPath -eq $hdrLaunchTarget) { return $link.Arguments -eq $hdrLaunchArguments }
+    if ($link.TargetPath -eq $hdrRegisteredTarget) { return $link.Arguments -eq $hdrLaunchArguments }
     $oldArguments = $installLocations | ForEach-Object { '//NoLogo "{0}"' -f (Join-Path $_ 'Start-Tray.vbs') }
     return $link.TargetPath -eq $scriptHost -and $link.Arguments -in $oldArguments
 }
@@ -216,7 +217,7 @@ function Save-HdrPreviousRuntime([string]$Previous,[string]$BackupDirectory) {
 
 function Remove-HdrSetupStaging([string]$Directory,[string]$Parent) {
     $target = [IO.Path]::GetFullPath($Directory)
-    if ([IO.Path]::GetDirectoryName($target) -ne [IO.Path]::GetFullPath($Parent).TrimEnd('\') -or
+    if ([IO.Path]::GetDirectoryName($target).TrimEnd('\') -ne [IO.Path]::GetFullPath($Parent).TrimEnd('\') -or
         [IO.Path]::GetFileName($target) -cnotmatch '^HdrSdrMenu-setup-[a-f0-9]{32}$') {
         throw 'The setup staging path is outside its expected location.'
     }
@@ -280,18 +281,60 @@ function Start-HdrSetupTray([string]$Reason) {
     } finally { $ready.Dispose() }
 }
 
-function Assert-HdrProtectedPath([string]$Path) {
+function Assert-HdrProtectedPath([string]$Path, [switch]$DriveRoot) {
     $item = Get-HdrPath $Path
     if (-not $item) { throw "Setup cannot find $Path." }
-    $acl = Get-Acl -LiteralPath $Path
+    $acl = $item.GetAccessControl()
     $trusted = 'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
     $write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+    # Standard volume roots allow creating folders, but must not allow replacing protected children.
+    if ($DriveRoot) { $write = [Security.AccessControl.FileSystemRights]'DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership' }
     $writers = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {
         $_.AccessControlType -eq 'Allow' -and -not ($_.PropagationFlags -band 'InheritOnly') -and
         ($_.FileSystemRights -band $write) -and $_.IdentityReference.Value -notin $trusted
     }
     if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted -or $writers) {
         throw "Setup requires an administrator-protected path at $Path."
+    }
+}
+
+function Get-HdrInstallPath([string]$Path) {
+    if ($Path -notmatch '^[A-Z]:\\[^\\]' -or $Path.Substring(3) -match '[:*?"<>|%]|[. ](\\|$)') {
+        throw 'Choose a dedicated folder on a local drive, such as D:\HDR Control.'
+    }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))
+    if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -notin 'NTFS','ReFS') {
+        throw 'Choose a folder on a local NTFS or ReFS drive.'
+    }
+    foreach ($reserved in $stateDir,$dataDir,$backupRoot) {
+        if ($full -eq $reserved -or $full.StartsWith($reserved + '\','OrdinalIgnoreCase')) {
+            throw "Choose a folder outside the HDR Control data directory at $reserved."
+        }
+    }
+    return $full
+}
+
+function Initialize-HdrProgramParent([string]$Path) {
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    if (-not $parent) {
+        Assert-HdrProtectedPath $Path -DriveRoot
+        return
+    }
+    Initialize-HdrProgramParent $parent
+    if (-not (Get-HdrPath $Path)) { New-HdrProtectedDirectory $Path }
+    Assert-HdrProtectedPath $Path
+}
+
+function Assert-HdrDestination([string]$Path, [string]$Previous) {
+    if ($Previous -and $Path -eq $Previous) { return }
+    if ($Previous -and $Path.StartsWith($Previous + '\','OrdinalIgnoreCase')) {
+        throw 'Choose a destination outside the current HDR Control installation.'
+    }
+    Assert-HdrNoAncestorLinks $Path
+    $item = Get-HdrPath $Path
+    if ($item -and (-not $item.PSIsContainer -or (Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1))) {
+        throw "The destination already contains files. Choose a new or empty folder instead of $Path."
     }
 }
 
@@ -391,6 +434,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $arguments = '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -Action {1} -NilesoftPath "{2}"' -f $PSCommandPath,$Action,$NilesoftPath
+    if ($InstallDir) { $arguments += ' -InstallDir "{0}"' -f (Get-HdrInstallPath $InstallDir) }
     if ($UpdateVersion) { $arguments += ' -UpdateVersion ' + $UpdateVersion }
     if ($RequireUpgrade) { $arguments += ' -RequireUpgrade' }
     if ($NoRestart) { $arguments += ' -NoRestart' }
@@ -399,22 +443,20 @@ if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Secur
 }
 
 $taskName = 'HdrSdrMenu-Label-' + ($identity.Name -split '\\')[-1]
-$taskArguments = '//NoLogo "{0}" Startup "$(Arg0)"' -f $launcher
-$legacyTaskArguments = '//NoLogo "{0}" Startup "$(Arg0)"' -f (Join-Path $dataDir 'Toggle-HdrSdr.vbs')
+$taskFormat = '//NoLogo "{0}" Startup "$(Arg0)"'
+$knownTaskArguments = $installLocations | ForEach-Object { $taskFormat -f (Join-Path $_ 'Toggle-HdrSdr.vbs') }
 $startupDirectory = [Environment]::GetFolderPath('Startup')
 $startupShortcut = Join-Path $startupDirectory 'HDR Control.lnk'
 $transactionName = 'HdrSdrMenu-setup-' + [guid]::NewGuid().ToString('N')
-$transaction = Join-Path $programFiles $transactionName
 $dataTransaction = Join-Path $env:ProgramData $transactionName
 $stateTransaction = Join-Path $localAppData $transactionName
-$next = Join-Path $transaction 'Current'
-$previous = Join-Path $transaction 'Previous'
 $legacyPrevious = Join-Path $dataTransaction 'Previous'
 $bridgeFiles = 'VERSION','Start-Tray.vbs','Toggle-HdrSdr.vbs'
 $moves = [Collections.Generic.List[object]]::new()
 $lock = [Threading.Mutex]::new($false,'Global\HdrSdrMenu.Setup')
 $locked = $false
 $hasTransaction = $false
+$hasOldTransaction = $false
 $hasDataTransaction = $false
 $hasStateTransaction = $false
 $dataCreated = $false
@@ -430,16 +472,37 @@ try {
     try { $locked = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'Another HDR Control installation is in progress.' }
     [void](Get-HdrPath $env:ProgramData)
-    Assert-HdrProtectedPath $programFiles
-    $programFolder = Get-HdrPath $installDir
     $existingEntry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
     if ($existingEntry -and ($existingEntry.Owner -ne $owner -or $existingEntry.OwnerSid -ne $identity.User.Value)) {
         throw 'This HDR Control installation belongs to a different Windows account.'
     }
-    if ($programFolder -and ($existingEntry.InstallLocation -ne $installDir -or -not $programFolder.PSIsContainer)) {
-        throw "Setup cannot replace the unrecognized folder at $installDir."
+    if ($existingEntry -and $existingEntry.InstallLocation -ne $currentDir) {
+        throw 'The installation folder changed while setup was starting. Run setup again.'
     }
-    if ($programFolder) { Assert-HdrProtectedPath $installDir }
+    if (-not $InstallDir) { $InstallDir = $currentDir }
+    $installDir = Get-HdrInstallPath $InstallDir
+    if (($Action -eq 'Uninstall' -or $UpdateVersion -or $RequireUpgrade) -and $installDir -ne $currentDir) {
+        throw 'Uninstall and in-app updates must use the registered installation folder.'
+    }
+    $programFolder = if ($existingEntry) {
+        [void](Get-HdrInstallPath $currentDir)
+        Assert-HdrNoAncestorLinks $currentDir
+        Get-HdrPath $currentDir
+    }
+    if ($programFolder) {
+        if (-not $programFolder.PSIsContainer) { throw "Expected a program folder at $currentDir." }
+        $oldParent = $programFolder.Parent.FullName
+        Initialize-HdrProgramParent $oldParent
+        Assert-HdrProtectedPath $currentDir
+    }
+    Assert-HdrDestination $installDir $existingEntry.InstallLocation
+    $hdrProgramDirectory = $installDir
+    $taskArguments = $taskFormat -f (Join-Path $installDir 'Toggle-HdrSdr.vbs')
+    $programParent = [IO.Path]::GetDirectoryName($installDir)
+    $transaction = Join-Path $programParent $transactionName
+    $next = Join-Path $transaction 'Current'
+    $previous = Join-Path $transaction 'Previous'
+    $emptyDestination = Join-Path $transaction 'Empty'
     Assert-HdrNoAncestorLinks $stateDir
     $localState = Get-HdrPath $stateDir
     if ($localState -and -not $localState.PSIsContainer) { throw "Setup expected a data directory at $stateDir." }
@@ -459,12 +522,12 @@ try {
     $importFile = Join-Path $imports 'hdr-context-menu.nss'
     $modify = Join-Path $imports 'modify.nss'
     $hasShell = [IO.File]::Exists($config)
+    if ($hasShell -and ($installDir.Contains("'") -or $env:SystemRoot.Contains("'"))) { throw 'Nilesoft cannot use program paths containing apostrophes.' }
 
     if ($UpdateVersion) {
-        if ($Action -ne 'Install' -or $PSScriptRoot -ne $installDir -or -not $existingEntry) {
+        if ($Action -ne 'Install' -or $PSScriptRoot -ne $installDir -or -not $programFolder) {
             throw 'Use the installed HDR Control to request an in-app update.'
         }
-        Assert-HdrProtectedPath $installDir
         Assert-HdrProtectedPath $PSCommandPath
         Assert-HdrProtectedPath (Join-Path $installDir 'Update-HdrApp.ps1')
         . (Join-Path $PSScriptRoot 'Update-HdrApp.ps1') -FunctionsOnly
@@ -509,7 +572,7 @@ try {
             $principal = [Security.Principal.NTAccount]::new($principal).Translate([Security.Principal.SecurityIdentifier]).Value
         }
         if ($principal -ne $identity.User.Value -or $task.Actions.Count -ne 1 -or
-            $task.Actions[0].Execute -ne $scriptHost -or $task.Actions[0].Arguments -notin @($taskArguments,$legacyTaskArguments)) {
+            $task.Actions[0].Execute -ne $scriptHost -or $task.Actions[0].Arguments -notin $knownTaskArguments) {
             throw 'An unrelated scheduled task already uses the HDR Control task name.'
         }
         $taskXml = Export-ScheduledTask -TaskName $taskName -TaskPath '\'
@@ -520,7 +583,7 @@ try {
     . (Join-Path $PSScriptRoot 'Update-HdrApp.ps1') -FunctionsOnly
     $runtimeFiles = @(Get-HdrPackageFiles) + @('LICENSE','package.commit','HDR Control.exe')
     $installedVersionPath = Join-Path $installDir 'VERSION'
-    $previousVersionPath = if ($programFolder) { $installedVersionPath } else { Join-Path $dataDir 'VERSION' }
+    $previousVersionPath = if ($programFolder) { Join-Path $currentDir 'VERSION' } else { Join-Path $dataDir 'VERSION' }
     $previousVersion = $null
     if (Get-HdrPath $previousVersionPath) {
         [void][version]::TryParse([IO.File]::ReadAllText($previousVersionPath).Trim(),[ref]$previousVersion)
@@ -534,12 +597,19 @@ try {
         throw 'The update requires an installed version older than this installer.'
     }
 
+    if ($programParent -ne $oldParent) { Initialize-HdrProgramParent $programParent }
     New-HdrProtectedDirectory $transaction
     $hasTransaction = $true
+    # Directory moves must stay on one volume, including during rollback.
+    if ($programFolder -and $programFolder.Root.FullName -ne [IO.Path]::GetPathRoot($installDir)) {
+        $oldTransaction = Join-Path $oldParent $transactionName
+        New-HdrProtectedDirectory $oldTransaction
+        $hasOldTransaction = $true
+        $previous = Join-Path $oldTransaction 'Previous'
+    }
     if ($Action -eq 'Install') {
         New-HdrProtectedDirectory $next
         Write-Output 'Verifying the payload and preparing protected program files.'
-        if ($hasShell -and ($installDir.Contains("'") -or $env:SystemRoot.Contains("'"))) { throw 'Nilesoft cannot use program paths containing apostrophes.' }
         foreach ($name in $runtimeFiles) {
             $file = Get-HdrPath (Join-Path $PSScriptRoot $name)
             if ($file -and -not $file.PSIsContainer) { [IO.File]::Copy($file.FullName,(Join-Path $next $name)); continue }
@@ -573,7 +643,7 @@ try {
     $fileSnapshots = @(foreach ($path in $filePaths) { Save-HdrSetupFile $path $transaction })
 
     Write-Output 'Replacing the program files and preserving user state.'
-    Move-HdrSetupItem $installDir $previous
+    if ($programFolder) { Move-HdrSetupItem $currentDir $previous }
     if ($migrateData -or $createBridge) {
         New-HdrProtectedDirectory $dataTransaction
         $hasDataTransaction = $true
@@ -589,8 +659,13 @@ try {
     }
     if ($migrateData) { Move-HdrSetupData $legacyPrevious $stateDir $moves }
     if ($Action -eq 'Install') {
+        if (Get-HdrPath $installDir) {
+            Assert-HdrDestination $installDir ''
+            [IO.Directory]::Move($installDir,$emptyDestination)
+        }
         [IO.Directory]::Move($next,$installDir)
         $activated = $true
+        if ($installDir -ne $currentDir) { $installLocations += $installDir }
     }
 
     Write-Output 'Registering HDR Control with Windows.'
@@ -710,6 +785,7 @@ try {
         }
         try {
             if ($activated) { [IO.Directory]::Move($installDir,$next) }
+            if ([IO.Directory]::Exists($emptyDestination)) { [IO.Directory]::Move($emptyDestination,$installDir) }
             Restore-HdrSetupData $moves
             if ($stateCreated) {
                 Move-HdrSetupItem $stateDir $stateTransaction
@@ -717,7 +793,7 @@ try {
             }
             if ($dataCreated) { [IO.Directory]::Move($dataDir,(Join-Path $dataTransaction 'FailedData')) }
             if ([IO.Directory]::Exists($legacyPrevious)) { [IO.Directory]::Move($legacyPrevious,$dataDir) }
-            if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Move($previous,$installDir) }
+            if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Move($previous,$currentDir) }
         } catch { $rollbackErrors.Add($_.Exception.Message) }
         if ($integrationStarted) {
             foreach ($snapshot in $fileSnapshots) {
@@ -742,18 +818,26 @@ try {
             } catch { $rollbackErrors.Add($_.Exception.Message) }
         }
     }
+    [Console]::Error.WriteLine('Setup error: ' + $failure.Exception.Message)
     Write-Error $failure -ErrorAction Continue
     if ($rollbackErrors.Count) {
         $preserveTransaction = $true
-        $recoveryPaths = @($transaction,$dataTransaction,$stateTransaction | Where-Object { [IO.Directory]::Exists($_) })
+        $recoveryPaths = @($transaction,$oldTransaction,$dataTransaction,$stateTransaction | Where-Object { [IO.Directory]::Exists($_) })
         Write-Error ("Recovery files remain at $($recoveryPaths -join ', '). " + ($rollbackErrors -join ' | ')) -ErrorAction Continue
     }
     exit 1
 } finally {
     if (-not $preserveTransaction) {
         if ($hasTransaction) {
-            try { Remove-HdrSetupStaging $transaction $programFiles }
+            try {
+                if ([IO.Directory]::Exists($emptyDestination)) { [IO.Directory]::Delete($emptyDestination) }
+                Remove-HdrSetupStaging $transaction $programParent
+            }
             catch { Write-Warning ("Could not remove setup staging at $transaction. " + $_.Exception.Message) }
+        }
+        if ($hasOldTransaction) {
+            try { Remove-HdrSetupStaging $oldTransaction $oldParent }
+            catch { Write-Warning ("Could not remove setup staging at $oldTransaction. " + $_.Exception.Message) }
         }
         if ($hasDataTransaction) {
             try { Remove-HdrSetupStaging $dataTransaction $env:ProgramData }

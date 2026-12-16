@@ -590,12 +590,16 @@ namespace LocalHdrMenu {
         string selectedId;
         bool updatingPicker;
         Size pageSize;
+        int minimumFooterWidth;
+        bool resizing;
         readonly Panel footer;
         internal readonly DialogCheckBox StartWithWindows=new DialogCheckBox {Name="StartWithWindows",Text="Start with Windows",Enabled=false};
         internal readonly Panel AutomaticOffNotice;
         internal readonly DialogButton EnableAutomatic=new DialogButton(ButtonIcon.Play) {Text="Enable auto-switching",Dock=DockStyle.Right,Width=182};
         readonly Label hdrStatus=new Label {Text="HDR is off.",TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true};
-        readonly LinkLabel hdrProfileLink=new LinkLabel {TextAlign=ContentAlignment.MiddleLeft,
+        readonly Label hdrProfileCaption=new Label {Text="HDR profile:",TextAlign=ContentAlignment.BottomLeft,UseCompatibleTextRendering=false};
+        readonly ToolTip hdrProfileTip=new ToolTip();
+        readonly LinkLabel hdrProfileLink=new LinkLabel {TextAlign=ContentAlignment.MiddleLeft,UseCompatibleTextRendering=false,
             AutoEllipsis=true,UseMnemonic=false,LinkBehavior=LinkBehavior.AlwaysUnderline,TabIndex=2};
         readonly DialogButton enableHdr=new DialogButton(ButtonIcon.EnableHdr) {Text="Enable HDR",TabIndex=0};
         readonly DialogButton disableHdr=new DialogButton(ButtonIcon.DisableHdr) {Text="Disable HDR",TabIndex=1};
@@ -606,6 +610,156 @@ namespace LocalHdrMenu {
 
         public static bool NotificationsEnabled(string settingsKey) {
             return settingsKey==null || !Equals(Registry.GetValue(settingsKey,NotificationsValue,1),0);
+        }
+
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wParam,IntPtr lParam);
+        [StructLayout(LayoutKind.Sequential)] struct NativeRect {
+            public int Left,Top,Right,Bottom;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct NcCalcSize {
+            public NativeRect NewClient,OldWindow,OldClient;
+        }
+        // When the origin moves, Windows can present the title bar and child windows
+        // at different sizes. Submit the caption and the newly laid out controls
+        // together at their screen position, independent of the moving client.
+        sealed class ResizeLayer : NativeWindow {
+            [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window,IntPtr dc,uint flags);
+            [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr window,IntPtr screen,ref Point position,
+                ref Size size,IntPtr source,ref Point origin,int colorKey,IntPtr blend,int flags);
+            [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window,int command);
+            [DllImport("gdi32.dll")] static extern bool SetViewportOrgEx(IntPtr dc,int x,int y,IntPtr previous);
+            Bitmap caption;
+            int inset;
+
+            internal bool Open(SettingsForm owner) {
+                // PrintWindow can return the previous desktop frame during a move.
+                // Take only the caption, once, while the window is still stationary.
+                var client=owner.PointToScreen(Point.Empty);
+                int height=client.Y-owner.Top;
+                if(height<=0) return false;
+                inset=client.X-owner.Left;
+                caption=new Bitmap(owner.Width,height);
+                using(var graphics=Graphics.FromImage(caption)) {
+                    var dc=graphics.GetHdc();
+                    try { if(!PrintWindow(owner.Handle,dc,2 /* PW_RENDERFULLCONTENT */)) return false; }
+                    finally { graphics.ReleaseHdc(dc); }
+                }
+                try {
+                    // An owned popup would be cloaked along with the real window.
+                    CreateHandle(new CreateParams {
+                        Style=unchecked((int)0x80000000), // WS_POPUP
+                        ExStyle=0x080800a0 // NOACTIVATE | LAYERED | TOOLWINDOW | TRANSPARENT
+                    });
+                } catch(System.ComponentModel.Win32Exception) { return false; }
+                DisableWindowTransitions(Handle);
+                if(!Present(owner)) return false;
+                ShowWindow(Handle,4); // SW_SHOWNOACTIVATE
+                return true;
+            }
+            void DrawCaption(Graphics g,int width,int height) {
+                // Preserve the icon and buttons at their respective edges. Only
+                // the blank part between them changes width during a drag.
+                int span=Math.Min(width,caption.Width-2*inset);
+                int left=span/2,right=span-left;
+                if(width>span) {
+                    using(var brush=new SolidBrush(caption.GetPixel(caption.Width/2,caption.Height/2)))
+                        g.FillRectangle(brush,left,0,width-span,height);
+                }
+                g.DrawImage(caption,new Rectangle(0,0,left,height),inset,0,left,caption.Height,GraphicsUnit.Pixel);
+                g.DrawImage(caption,new Rectangle(width-right,0,right,height),caption.Width-inset-right,0,right,caption.Height,GraphicsUnit.Pixel);
+            }
+            internal bool Present(SettingsForm owner) {
+                var client=owner.RectangleToScreen(owner.ClientRectangle);
+                var position=new Point(client.Left,owner.Top);
+                var size=new Size(client.Width,client.Bottom-position.Y);
+                int height=client.Top-position.Y;
+                if(height<=0 || client.Width<=0 || client.Height<=0) return false;
+                using(var target=owner.CreateGraphics())
+                using(var frame=BufferedGraphicsManager.Current.Allocate(target,new Rectangle(Point.Empty,size))) {
+                    var g=frame.Graphics;
+                    g.Clear(owner.BackColor);
+                    DrawCaption(g,size.Width,height);
+                    var dc=g.GetHdc();
+                    try {
+                        const int WM_PRINT=0x0317,printFlags=0x001e; // NONCLIENT | CLIENT | ERASEBKGND | CHILDREN
+                        foreach(var panel in new Control[]{owner.Sections.Parent,owner.footer}) {
+                            SetViewportOrgEx(dc,panel.Left,height+panel.Top,IntPtr.Zero);
+                            SendMessage(panel.Handle,WM_PRINT,dc,new IntPtr(printFlags));
+                        }
+                        SetViewportOrgEx(dc,0,0,IntPtr.Zero);
+                        var origin=Point.Empty;
+                        return UpdateLayeredWindow(Handle,IntPtr.Zero,ref position,ref size,dc,ref origin,0,IntPtr.Zero,4 /* ULW_OPAQUE */);
+                    } finally { g.ReleaseHdc(dc); }
+                }
+            }
+            internal void Close() {
+                if(Handle!=IntPtr.Zero) DestroyHandle();
+                if(caption!=null) { caption.Dispose(); caption=null; }
+            }
+        }
+        [DllImport("dwmapi.dll")] static extern int DwmFlush();
+        readonly ResizeLayer resizeLayer=new ResizeLayer();
+        protected override CreateParams CreateParams {
+            get {
+                var parameters=base.CreateParams;
+                parameters.ClassStyle|=0x0003; // CS_HREDRAW | CS_VREDRAW
+                if(resizing) parameters.ExStyle|=0x02000000; // WS_EX_COMPOSITED
+                return parameters;
+            }
+        }
+        void SetResizing(bool value) {
+            resizing=value;
+            DoubleBuffered=!value;
+            UpdateStyles();
+            if(!value) EndPreview();
+        }
+        void EndPreview() {
+            if(resizeLayer.Handle==IntPtr.Zero) return;
+            try { RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0585); } // Repaint frame and children before revealing.
+            finally {
+                Cloak(false);
+                DwmFlush();
+                resizeLayer.Close();
+            }
+        }
+        protected override void OnHandleDestroyed(EventArgs e) {
+            resizeLayer.Close();
+            base.OnHandleDestroyed(e);
+        }
+        protected override void WndProc(ref Message m) {
+            const int WM_NCCALCSIZE=0x0083;
+            base.WndProc(ref m);
+            if(!resizing || m.Msg!=WM_NCCALCSIZE || m.WParam==IntPtr.Zero || IsCloaked || resizeLayer.Handle!=IntPtr.Zero) return;
+            var bounds=(NcCalcSize)m.GetLParam(typeof(NcCalcSize));
+            var next=bounds.NewClient;
+            if(next.Left==bounds.OldClient.Left && next.Top==bounds.OldClient.Top) return;
+            if(next.Right-next.Left==ClientSize.Width && next.Bottom-next.Top==ClientSize.Height) return;
+            // Cover the original frame before Windows moves the live form. It
+            // keeps native mouse capture and continues to lay out every size.
+            try {
+                if(resizeLayer.Open(this)) {
+                    DwmFlush();
+                    Cloak(true);
+                }
+            } finally { if(!IsCloaked) resizeLayer.Close(); }
+        }
+        protected override void OnResize(EventArgs e) {
+            if(!resizing) { base.OnResize(e); return; }
+            if(resizeLayer.Handle!=IntPtr.Zero) {
+                bool updated=false;
+                try {
+                    base.OnResize(e);
+                    updated=resizeLayer.Present(this);
+                } finally { if(!updated) EndPreview(); }
+                return;
+            }
+            const int WM_SETREDRAW=0x000b;
+            var content=Sections.Parent.Handle;
+            SendMessage(content,WM_SETREDRAW,IntPtr.Zero,IntPtr.Zero);
+            try { base.OnResize(e); }
+            finally { SendMessage(content,WM_SETREDRAW,new IntPtr(1),IntPtr.Zero); }
+            Refresh();
+            RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0180); // ALLCHILDREN | UPDATENOW
         }
 
         public SettingsForm() : this(@"HKEY_CURRENT_USER\Software\HdrContextMenu") { }
@@ -638,9 +792,9 @@ namespace LocalHdrMenu {
             enableHdr.Bounds=disableHdr.Bounds=new Rectangle(24,notifications.Top,122,notifications.Height);
             int statusLeft=enableHdr.Right+12;
             hdrStatus.SetBounds(statusLeft,notifications.Top,actionSpace.Width-statusLeft-8,notifications.Height);
-            hdrProfileLink.Bounds=hdrStatus.Bounds;
-            hdrStatus.Anchor=hdrProfileLink.Anchor=brightnessActions.Anchor;
-            brightnessActions.Controls.AddRange(new Control[]{enableHdr,disableHdr,hdrStatus,hdrProfileLink});
+            hdrProfileCaption.SetBounds(statusLeft,0,hdrStatus.Width,hdrStatus.Top+hdrStatus.Height/2);
+            hdrStatus.Anchor=hdrProfileCaption.Anchor=hdrProfileLink.Anchor=brightnessActions.Anchor;
+            brightnessActions.Controls.AddRange(new Control[]{enableHdr,disableHdr,hdrStatus,hdrProfileCaption,hdrProfileLink});
             var gameActions=new Panel {Size=actionSpace,Anchor=brightnessActions.Anchor,Visible=false,TabIndex=0};
             var profileActions=new Panel {Size=actionSpace,Anchor=gameActions.Anchor,Visible=false};
             profileActions.TabIndex=0;
@@ -654,7 +808,13 @@ namespace LocalHdrMenu {
             footer.TabIndex=1;
             Sections.Size=new Size(ClientSize.Width-Padding.Horizontal,ClientSize.Height-Padding.Vertical-footer.Height);
             content.Controls.Add(Sections); Controls.Add(content); content.BringToFront();
+            ResizeBegin+=delegate { SetResizing(true); };
+            ResizeEnd+=delegate { SetResizing(false); };
             Load+=delegate {
+                // Keep the same scaled gap after Edit custom list as between the two buttons.
+                var edit=Games.EditCustomButton;
+                int gap=edit.Left-Games.UpdateCommunityButton.Right;
+                minimumFooterWidth=Width-(StartWithWindows.Left-edit.Right)+gap;
                 // Dock to the scrollable display area so a vertical scrollbar
                 // reduces the page width without also forcing a horizontal bar.
                 pageSize=new Size(Sections.Width-SystemInformation.VerticalScrollBarWidth,Sections.Height);
@@ -688,6 +848,7 @@ namespace LocalHdrMenu {
             enableHdr.Click+=delegate { RequestHdrChange("EnableHdr"); };
             disableHdr.Click+=delegate { RequestHdrChange("DisableHdr"); };
             hdrProfileLink.LinkClicked+=delegate { Request("ColorProfileSettings",selectedId); };
+            hdrProfileLink.Disposed+=delegate { hdrProfileTip.Dispose(); };
             Games.Embed(games); Profiles.Embed(profiles);
             Games.BringToFront();
             EnableAutomatic.Click+=delegate {
@@ -772,6 +933,7 @@ namespace LocalHdrMenu {
             // On a smaller monitor, leave room for the one unavoidable scrollbar.
             if(minimum.Height>workArea.Height) minimum.Width+=SystemInformation.VerticalScrollBarWidth;
             if(minimum.Width>workArea.Width) minimum.Height+=SystemInformation.HorizontalScrollBarHeight;
+            minimum.Width=Math.Max(minimum.Width,minimumFooterWidth);
             MinimumSize=new Size(Math.Min(minimum.Width,workArea.Width),Math.Min(minimum.Height,workArea.Height));
         }
         void RestoreWindowPreferences() {
@@ -849,6 +1011,9 @@ namespace LocalHdrMenu {
             var d=index<0 ? null : displays[index];
             bool hdrOff=d!=null && d.HdrOff;
             bool hdrOn=d!=null && !d.HdrOff;
+            string profile=hdrOn ? d.HdrColorProfile ?? "" : "";
+            hdrProfileCaption.Visible=profile.Length>0;
+            if(hdrProfileTip.GetToolTip(hdrProfileLink)!=profile) hdrProfileTip.SetToolTip(hdrProfileLink,profile);
             hdrProfileLink.Visible=hdrOn;
             hdrStatus.Visible=hdrOff;
             enableHdr.Visible=hdrOff;
@@ -856,12 +1021,10 @@ namespace LocalHdrMenu {
             enableHdr.Enabled=hdrOff && !d.Busy;
             disableHdr.Enabled=hdrOn && !d.Busy;
             if(hdrOn) {
-                string prefix=String.IsNullOrEmpty(d.HdrColorProfile) ? "" : "HDR profile: ";
-                string text=prefix.Length==0 ? "No HDR profile selected" : prefix+d.HdrColorProfile;
-                if(hdrProfileLink.Text!=text) {
-                    hdrProfileLink.Text=text;
-                    hdrProfileLink.LinkArea=new LinkArea(prefix.Length,text.Length-prefix.Length);
-                }
+                hdrProfileLink.Text=profile.Length>0 ? profile : "No HDR profile selected";
+                hdrProfileLink.Bounds=profile.Length>0
+                    ? new Rectangle(hdrStatus.Left,hdrProfileCaption.Bottom,hdrStatus.Width,hdrProfileLink.PreferredHeight)
+                    : hdrStatus.Bounds;
                 hdrProfileLink.AccessibleDescription="Open Windows color profile settings for "+d.Name+".";
             }
             if(Brightness!=null && (d==null || Brightness.DisplayId!=d.DisplayId || Brightness.PreferenceKey!=d.PreferenceKey)) {

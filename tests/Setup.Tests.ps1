@@ -3,6 +3,10 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 . (Join-Path $repo 'Setup.ps1') -FunctionsOnly
 function Assert($Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
+function Reject([scriptblock]$Action,[string]$Message) {
+    try { & $Action } catch { return }
+    throw $Message
+}
 
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $root = Join-Path $temp ('hdr-setup-tests-' + [guid]::NewGuid().ToString('N'))
@@ -15,10 +19,25 @@ try {
     $null = New-Item -ItemType Directory -Path $previous
     New-HdrProtectedDirectory $next
     New-HdrProtectedDirectory $userState $sid
-    Assert-HdrProtectedPath $next
+    & {
+        function Get-Acl { throw 'The PowerShell security module could not be loaded.' }
+        Assert-HdrProtectedPath $next
+        Reject { Assert-HdrProtectedPath $userState } 'User-writable app code must remain forbidden'
+        $custom = Join-Path $root 'Custom Folder\HDR Control'
+        Assert ((Get-HdrInstallPath ($custom + '\')) -eq $custom) 'A custom install path with spaces was not normalized'
+        Assert-HdrDestination $custom $next
+        Assert-HdrDestination $previous $next
+        Reject { Assert-HdrDestination (Join-Path $next 'Nested') $next } 'Setup allowed installing inside the previous app'
+        Reject { Get-HdrInstallPath $stateDir } 'Setup allowed overwriting user data'
+        Reject { Get-HdrInstallPath (Join-Path $backupRoot 'new') } 'Setup allowed installing inside backups'
+        Reject { Get-HdrInstallPath ([IO.Path]::GetPathRoot($root)) } 'Setup allowed installing into a drive root'
+        Reject { Get-HdrInstallPath '..\app' } 'Setup allowed a relative installation path'
+    }
     [IO.File]::WriteAllText((Join-Path $previous 'HdrApps.custom.txt'),'custom apps')
     [IO.File]::WriteAllText((Join-Path $previous 'HdrProfiles.json'),'saved profiles')
     [IO.File]::WriteAllText((Join-Path $previous 'Setup.ps1'),'previous setup')
+    Reject { Assert-HdrDestination $previous $next } 'Setup accepted an unrelated nonempty folder'
+    Assert-HdrDestination $previous $previous
     $null = New-Item -ItemType Directory -Path (Join-Path $previous 'backups')
     [IO.File]::WriteAllText((Join-Path $previous 'backups\shell.nss'),'old config')
     $moves = [Collections.Generic.List[object]]::new()
@@ -26,7 +45,7 @@ try {
     Assert ([IO.File]::ReadAllText((Join-Path $userState 'HdrApps.custom.txt')) -eq 'custom apps') 'Legacy custom apps were not migrated to the user directory'
     Assert ([IO.File]::ReadAllText((Join-Path $previous 'backups\shell.nss')) -eq 'old config') 'Legacy backups must remain available for archival'
     Assert ([IO.File]::Exists((Join-Path $previous 'Setup.ps1'))) 'The prior runtime must remain available for rollback'
-    $stateAcl = Get-Acl -LiteralPath $userState
+    $stateAcl = [IO.Directory]::GetAccessControl($userState)
     Assert ($stateAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]).IdentityReference.Value -contains $sid) 'The signed-in user must be able to write state'
     Restore-HdrSetupData $moves
     Assert ([IO.File]::ReadAllText((Join-Path $previous 'HdrProfiles.json')) -eq 'saved profiles') 'Rollback did not return profiles to the legacy install'
@@ -74,10 +93,24 @@ try {
     Assert ($link.IconLocation -eq ',0') 'The Start menu shortcut must use the executable icon'
     $folder = (New-Object -ComObject Shell.Application).NameSpace($root)
     Assert ($folder.ParseName('HDR Control.lnk').ExtendedProperty('System.AppUserModel.ID') -eq 'Notuxius.HdrControl') 'The Start menu shortcut must retain its notification identity'
+    & {
+        $hdrStartupLink = $startMenuLink
+        $hdrProgramDirectory = $next
+        Assert (Test-HdrStartupShortcut) 'Setup must recognize the old logon shortcut during relocation'
+        Set-HdrStartupEnabled $true -Refresh
+        $moved = $shortcutShell.CreateShortcut($startMenuLink)
+        Assert ($moved.TargetPath -eq (Join-Path $next 'HDR Control.exe') -and $moved.WorkingDirectory -eq $next) 'The new shortcut must use the chosen folder'
+    }
 
     $registry = 'HKCU:\Software\HdrSetup.Tests-' + [guid]::NewGuid().ToString('N')
     try {
         $null = New-Item -Path ($registry + '\command') -Force
+        & {
+            $hdrUninstallKey = $registry
+            Set-ItemProperty -LiteralPath $registry -Name Owner -Value $owner
+            Set-ItemProperty -LiteralPath $registry -Name InstallLocation -Value $next
+            Assert ((Get-HdrProgramDirectory) -eq $next) 'Updates must reuse the registered install folder'
+        }
         Set-Item -LiteralPath ($registry + '\command') -Value 'original command'
         $key = Save-HdrSetupRegistry $registry $root
         Set-Item -LiteralPath ($registry + '\command') -Value 'modified command'

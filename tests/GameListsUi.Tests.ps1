@@ -5,7 +5,16 @@ $repo=Split-Path $PSScriptRoot
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 Add-Type -Path @((Join-Path $repo 'TrayTheme.cs'),(Join-Path $repo 'ProfilesUi.cs')) -ReferencedAssemblies System.Windows.Forms,System.Drawing,UIAutomationProvider,UIAutomationTypes,WindowsBase
 [Windows.Forms.Application]::EnableVisualStyles()
-Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class GameListInput { [DllImport("user32")] public static extern int GetWindowLong(IntPtr h,int index); [DllImport("user32")] public static extern IntPtr SendMessage(IntPtr h,int m,IntPtr w,IntPtr l); [DllImport("user32")] public static extern bool PostMessage(IntPtr h,int m,IntPtr w,IntPtr l); }'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GameListInput {
+    [DllImport("user32")] public static extern int GetWindowLong(IntPtr h,int index);
+    [DllImport("user32")] public static extern IntPtr SendMessage(IntPtr h,int m,IntPtr w,IntPtr l);
+    [DllImport("user32")] public static extern bool PostMessage(IntPtr h,int m,IntPtr w,IntPtr l);
+    [DllImport("user32")] public static extern bool GetUpdateRect(IntPtr h,IntPtr rect,bool erase);
+}
+'@
 function Send-ListMouse($List,$Point,$Down,$Up,$Button) {
     $pos=[IntPtr]($Point.X -bor ($Point.Y -shl 16))
     [void][GameListInput]::PostMessage($List.Handle,$Down,[IntPtr]$Button,$pos)
@@ -333,15 +342,32 @@ try {
                 $window.Games.AddRow($section,'B.exe','Zulu','2026-01-01',$true,$true)
             }
             $window.Games.FinishRows()
-            $window.ShowInTaskbar=$false; $window.StartPosition='Manual'; $window.Location=[Drawing.Point]::new(-30000,-30000)
-            $window.Sections.SelectedIndex=1; $window.Show()
-            $window.Size=$window.MinimumSize
+            # Keep the cloaked window inside the display so Windows actually paints the list.
+            $window.ShowInTaskbar=$false; $window.StartPosition='Manual'; $window.Location=[Drawing.Point]::new(160,0)
+            $window.Sections.SelectedIndex=1; $window.Show(); $window.Refresh()
+            $bounds=$window.Bounds
+            $close=[Windows.Forms.Control]$window.CancelButton
+            $closeX=$close.PointToScreen([Drawing.Point]::Empty).X
+            [void][GameListInput]::SendMessage($window.Handle,0x0231,[IntPtr]0,[IntPtr]0) # WM_ENTERSIZEMOVE
+            try {
+                Assert (([GameListInput]::GetWindowLong($window.Handle,-20) -band 0x02000000) -ne 0) 'Resize must composite the list, tabs and footer together'
+                foreach($width in @(($bounds.Width+160),$window.MinimumSize.Width)) {
+                    $window.SetBounds($bounds.Right-$width,$bounds.Top,$width,$window.MinimumSize.Height)
+                    Assert ($close.PointToScreen([Drawing.Point]::Empty).X -eq $closeX) 'Dragging the left edge moved the right side of the footer'
+                    foreach($control in $window.Sections,$lists[0],$close.Parent) {
+                        Assert (-not [GameListInput]::GetUpdateRect($control.Handle,[IntPtr]0,$false)) "Resize left $($control.GetType().Name) waiting for paint"
+                    }
+                }
+            } finally { [void][GameListInput]::SendMessage($window.Handle,0x0232,[IntPtr]0,[IntPtr]0) } # WM_EXITSIZEMOVE
+            $window.Location=[Drawing.Point]::new(-30000,-30000)
+            Assert (([GameListInput]::GetWindowLong($window.Handle,-20) -band 0x02000000) -eq 0) 'List scrolling must use its own buffer after resizing'
             $startup=$window.Controls.Find('StartWithWindows',$true)[0]
             $notifications=$window.Controls.Find('ShowNotifications',$true)[0]
-            $close=[Windows.Forms.Control]$window.CancelButton
             Assert ($notifications -is [Windows.Forms.CheckBox] -and $notifications.Visible -and $notifications.Checked -eq (-not $reopen)) 'Settings must default to showing notifications and restore the saved preference'
             Assert ($startup.Visible -and $startup.Parent -eq $notifications.Parent -and $startup.Top -eq $notifications.Top -and $startup.Right -le $notifications.Left) 'Start with Windows must sit to the left of Show notifications on the same row'
-            Assert ($notifications.Parent -eq $close.Parent -and $notifications.Right -lt $close.Left -and $window.Games.EditCustomButton.Right -le $startup.Left) 'Settings checkboxes overlap the footer actions at minimum width'
+            $edit=$window.Games.EditCustomButton
+            $gap=$edit.Left-$window.Games.UpdateCommunityButton.Right
+            Assert ($notifications.Parent -eq $close.Parent -and $notifications.Right -lt $close.Left -and $startup.Left-$edit.Right -ge $gap) 'Settings checkboxes crowd the footer actions at minimum width'
             foreach($check in $startup,$notifications) {
                 $graphics=$check.CreateGraphics()
                 try {

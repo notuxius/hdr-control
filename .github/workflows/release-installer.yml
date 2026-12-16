@@ -46,5 +46,5 @@ jobs:
         run: |
           $version = (Get-Content source/VERSION -Raw).Trim()
           $installer = "dist/HDR-Control-$version-Setup.exe"
-          gh release create $env:RELEASE_TAG $installer "$installer.sha256" --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --title "HDR Control $env:RELEASE_TAG" --notes "If you have v1.7.3 or earlier, download and run Setup.exe once to switch to installer-based in-app updates."
+          gh release create $env:RELEASE_TAG $installer "$installer.sha256" --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --title "HDR Control $env:RELEASE_TAG"
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed.' }

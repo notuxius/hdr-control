@@ -1,6 +1,6 @@
 # HDR Control
 
-Current source version: **1.8.0**.
+Current source version: **1.9.1**.
 
 Control HDR, automate switching, and adjust SDR brightness on Windows. Formerly **HDR Context Menu**.
 
@@ -135,7 +135,13 @@ Ideas for this project were inspired by:
 
 ## Install
 
-Download **HDR-Control-VERSION-Setup.exe** from the [latest release](https://github.com/notuxius/hdr-control/releases/latest) and run it. Accept the Windows administrator prompt using your current account. Setup can restart Explorer when Nilesoft is installed, which may close open folder windows. If the restart cannot be confirmed, setup finishes and records a warning in its log. Run the installer again to update manually.
+Download **HDR-Control-VERSION-Setup.exe** from the [latest release](https://github.com/notuxius/hdr-control/releases/latest) and run it. Accept the Windows administrator prompt using your current account.
+
+On **Select Destination Location**, keep the suggested folder or click **Browse**. The default is `%ProgramFiles%\HDR Control`. Choose a new or empty folder on a local NTFS or ReFS drive, such as `D:\HDR Control`. Setup creates missing folders and checks that existing parent folders are protected against changes by other users. It rejects links and unrelated folders that already contain files.
+
+Run the installer again to update or move the app. Setup suggests the current folder and in-app updates keep it. If you move the app, recreate any game shortcuts you saved that point to the old folder. Setup can restart Explorer when Nilesoft is installed, which may close open folder windows. If the restart cannot be confirmed, setup finishes and records a warning in its log.
+
+For a silent installation, pass `/DIR="D:\HDR Control"` to the installer to choose a folder. From the source directory, use `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup.ps1 -Action Install -InstallDir "D:\HDR Control"`.
 
 - Windows 10/11, Windows PowerShell 5.1, Windows Script Host, and an active HDR-capable display are required.
 - Tested on Windows 11 with Nilesoft Shell 1.9.17. No monitor model restriction.
@@ -144,7 +150,7 @@ Download **HDR-Control-VERSION-Setup.exe** from the [latest release](https://git
 - The action affects all active HDR-capable displays. If any are off, the next action is Enable HDR. If all are on, it is Disable HDR. With no capable display, the Nilesoft action is disabled and the native entry is hidden.
 - Setup itself does not change HDR. After installation, the restarted helper applies automatic HDR if a listed game/app is already running and automatic switching is enabled.
 
-This package serves one interactive user per PC. Run setup as the signed-in administrator from the Windows desktop. Setup places program files in `%ProgramFiles%\HDR Control`. Setup stores profiles, lists, and logs in `%LocalAppData%\HDR Control` and migrates existing files during upgrades. The native menu and the limited `HdrSdrMenu-Label-<username>` task run for that account.
+This package serves one interactive user per PC. Run setup as the signed-in administrator from the Windows desktop. Profiles, lists, and logs stay in `%LocalAppData%\HDR Control` across upgrades and folder changes. The native menu and the limited `HdrSdrMenu-Label-<username>` task run for that account.
 
 ## Uninstall
 
@@ -158,10 +164,10 @@ Open **Settings → Apps → Installed apps → HDR Control → Uninstall**. You
 
 Per-monitor commands use the selected display's identity, including its device path, rather than its name or position in the list. If that monitor disconnects, the command fails instead of falling back to all displays. All HDR buttons are disabled while a change or app update is running. Run `powershell.exe -NoProfile -File tests\Display.Tests.ps1` to test targeting, verification, and failure recovery using simulated displays.
 
-To inspect state without changing it:
+Run this command from the installation folder to inspect state without changing it.
 
 ```powershell
-powershell.exe -NoProfile -File "C:\Program Files\HDR Control\HdrSdrMenu.ps1" -Action Status
+powershell.exe -NoProfile -File .\HdrSdrMenu.ps1 -Action Status
 ```
 
 `Status` includes a `DisplayId` for each active monitor. Pass that value to `-DisplayId` with `-Action On`, `Off`, or `Toggle` to change just that monitor. Omitting `-DisplayId` retains the all-monitor behavior. Read a fresh ID after reconnecting a display or restarting Windows.

@@ -52,7 +52,8 @@ namespace LocalHdrMenu {
         }
         [DllImport("user32.dll")] internal static extern bool RedrawWindow(IntPtr window,IntPtr rect,IntPtr region,uint flags);
         bool cloaked;
-        void Cloak(bool value) {
+        protected bool IsCloaked { get { return cloaked; } }
+        protected void Cloak(bool value) {
             if(!TopLevel || !IsHandleCreated) return;
             int enabled=value?1:0;
             if(DwmSetWindowAttribute(Handle,13 /* DWMWA_CLOAK */,ref enabled,4)>=0) cloaked=value;
@@ -1506,7 +1507,11 @@ namespace LocalHdrMenu {
                             height-=(height-first.Top)%rowHeight;
                     }
                 }
-                base.SetBoundsCore(x,y,width,height,specified);
+                // Paint the resized list only after FitColumns has adjusted all five columns.
+                bool batch=IsHandleCreated && Visible && VirtualListSize>0 && width!=Width;
+                if(batch) BeginUpdate();
+                try { base.SetBoundsCore(x,y,width,height,specified); }
+                finally { if(batch) EndUpdate(); }
             }
             internal override void FitColumns() {
                 if(Columns.Count!=5) return;

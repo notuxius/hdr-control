@@ -56,7 +56,7 @@ try {
     $sentinel = Join-Path $temp 'result.txt'
     function Run-Launcher([string]$Arguments, [bool]$ShouldLaunch, [string]$Expected='Watch/False/') {
         if (Test-Path -LiteralPath $sentinel) { Remove-Item -LiteralPath $sentinel }
-        $process = Start-Process -FilePath "$env:SystemRoot\System32\cscript.exe" -ArgumentList ('//NoLogo "'+$launcher+'" '+$Arguments) -WindowStyle Hidden -Wait -PassThru
+        $process = Start-Process -FilePath "$env:SystemRoot\System32\cscript.exe" -ArgumentList ('//B //NoLogo "'+$launcher+'" '+$Arguments) -WindowStyle Hidden -Wait -PassThru
         if ($process.ExitCode -ne 0) { throw ('Launcher failed: '+$Arguments) }
         if ((Test-Path -LiteralPath $sentinel) -ne $ShouldLaunch) { throw ('Wrong startup behavior: '+$Arguments) }
         if ($ShouldLaunch -and [IO.File]::ReadAllText($sentinel) -ne $Expected) { throw 'Launcher chose wrong action' }
@@ -70,6 +70,28 @@ try {
     Run-Launcher ('Startup "UpdateComplete:' + $nonce + '"') $true ('Watch/True/' + $nonce)
     Run-Launcher 'Startup "LaunchNow:stale"' $false
     Run-Launcher 'Watch' $true
+    # Exercise the legacy launchers against the isolated installation registered here.
+    $registration = $key.Replace('HKCU:','HKCU') + '\InstallLocation'
+    $installedValue = 'HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\HdrContextMenu.Bootstrap\InstallLocation'
+    New-ItemProperty -LiteralPath $key -Name InstallLocation -Value $temp | Out-Null
+    $legacy = Join-Path $temp 'Legacy'
+    [void][IO.Directory]::CreateDirectory($legacy)
+    try {
+        $oldLauncher = Join-Path $legacy 'Toggle-HdrSdr.vbs'
+        $tray = Join-Path $legacy 'Start-Tray.vbs'
+        [IO.File]::WriteAllText($oldLauncher,$vbs.Replace('%ProgramData%\HdrSdrMenu',$legacy).Replace($installedValue,$registration))
+        $launcher = $oldLauncher
+        Run-Launcher 'Watch' $true
+        $start = [IO.File]::ReadAllText((Join-Path $repo 'Start-Tray.vbs')).Replace($installedValue,$registration)
+        [IO.File]::WriteAllText($tray,$start.Replace(', 0, False',', 0, True'))
+        $launcher = $tray
+        Run-Launcher '' $true
+    } finally {
+        [IO.File]::Delete($oldLauncher)
+        [IO.File]::Delete($tray)
+        [IO.Directory]::Delete($legacy)
+        $launcher = Join-Path $temp 'Toggle-HdrSdr.vbs'
+    }
     Set-HdrStartupEnabled $true
     Set-ItemProperty -LiteralPath $key -Name StartWithWindows -Value 1
     Set-HdrAutomationPreference 'UseCommunityApps' $false
