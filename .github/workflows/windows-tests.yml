@@ -14,15 +14,36 @@ permissions:
 jobs:
   regression:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
+      - name: Prepare the runner desktop for layout and live input tests
+        shell: powershell
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Get-DisplayResolution
+          (New-Object -ComObject Shell.Application).MinimizeAll()
       - name: Run Windows PowerShell 5.1 tests
         shell: powershell
         run: |
-          foreach ($test in 'Automation','Community','Desktop','DirectLaunch','Display','LaunchPreset','Profiles','Setup','Startup','Update') {
-            & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -STA -File "tests/$test.Tests.ps1"
-            if ($LASTEXITCODE -ne 0) { throw "Test failed: $test" }
+          $tests = @(Get-ChildItem -LiteralPath tests -File -Filter '*.Tests.ps1' | Sort-Object Name)
+          if ($tests.Count -lt 28) { throw "Expected at least 28 test scripts, found $($tests.Count)." }
+          $failed = @()
+          foreach ($test in $tests) {
+            $name = $test.Name
+            Write-Host "::group::$name"
+            # Only the isolated GitHub-hosted VM receives mouse and keyboard input.
+            $options = @()
+            if ($name -eq 'RunningApps.Tests.ps1') { $options += '-LiveInput' }
+            & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -STA -File $test.FullName @options
+            if ($LASTEXITCODE -ne 0) {
+              $failed += $name
+              Write-Host "::error file=tests/${name}::$name failed"
+            }
+            Write-Host '::endgroup::'
           }
+          Write-Host "$($tests.Count - $failed.Count) of $($tests.Count) test scripts passed."
+          if ($failed.Count) { throw "Failed tests: $($failed -join ', ')" }

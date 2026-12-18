@@ -348,7 +348,13 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         foreach ($card in @($day,$night)) { Check-PanelBounds $card $scale }
         Assert (-not $editor.Slider.Visible -and $day.Controls.Text -contains '62%' -and $night.Controls.Text -contains '24%') 'Scheduled level labels are incorrect'
         $content=$settings.Sections.Parent
-        $area=[Windows.Forms.Screen]::FromControl($settings).WorkingArea.Size
+        # WinForms can cap MinimumSize just inside the working area on a small desktop.
+        $probeForm=[Windows.Forms.Form]::new()
+        try {
+            $probeForm.Location=$settings.Location
+            $probeForm.MinimumSize=[Windows.Forms.Screen]::FromControl($settings).WorkingArea.Size
+            $area=$probeForm.MinimumSize
+        } finally { $probeForm.Dispose() }
         $settings.Size=[Drawing.Size]::new(100,100)
         [Windows.Forms.Application]::DoEvents()
         $sharedMinimum=$settings.MinimumSize

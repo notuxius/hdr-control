@@ -179,6 +179,8 @@ The public source contains no machine-specific user paths, credentials, or displ
 
 To publish an update, commit the new `VERSION` and changes, then push an annotated `vMAJOR.MINOR.PATCH` tag matching `VERSION`. GitHub Actions tests the tagged source and publishes the installer and its checksum in an immutable release. The in-app updater checks the release status and verifies the installer's size and SHA-256 digest before running it.
 
+The Windows workflow runs every `tests/*.Tests.ps1` script in a separate Windows PowerShell 5.1 process. It runs the live mouse and keyboard checks in `RunningApps.Tests.ps1` on the isolated GitHub runner. Releases require at least 28 scripts and all must pass. New test scripts are picked up automatically.
+
 To build an installer locally, install Inno Setup 6 and run `powershell.exe -NoProfile -File installer\Build-Installer.ps1 -SourceCommit (git rev-parse HEAD)`. Outputs are written to `dist`. Use `-SourceRoot` to build an installer for an older extracted release without changing its source. Run silent setup in the signed-in administrator's session with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`. Add `/NoRestartShell=1` to keep Explorer running and `/LOG="C:\Path\HDR-Control-Setup.log"` to choose the log location. Setup returns a nonzero exit code if installation fails, including when the tray fails to start and setup rolls back.
 
 Run `powershell.exe -NoProfile -STA -File tests\Update.Tests.ps1` to verify version ordering, installer validation, installation, and cancellation using isolated files and mocked installers.

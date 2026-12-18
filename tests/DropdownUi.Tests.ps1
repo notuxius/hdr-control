@@ -20,6 +20,7 @@ public static class DropdownProbe {
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wparam,IntPtr lparam);
     [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr window,ref Info info);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window,out Rect rect);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window,out Rect rect);
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window,int index);
     [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr window,IntPtr region);
     [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int left,int top,int right,int bottom);
@@ -72,7 +73,10 @@ public static class DropdownProbe {
         using(var listImage=Print(list,popup)) {
             int fieldSeam=above?0:fieldImage.Height-1;
             int color=surface.ToArgb();
-            foreach(int x in new[]{1,width/2,width-2}) {
+            // Sample the list background just inside its client edge, before any native scrollbar.
+            Rect client;
+            if(!GetClientRect(list,out client)) return false;
+            foreach(int x in new[]{1,width/2,client.Right-2}) {
                 if(fieldImage.GetPixel(x,fieldSeam).ToArgb()!=color || listImage.GetPixel(x,popupSeam).ToArgb()!=color)
                     return false;
             }
@@ -142,6 +146,10 @@ function Test-JoinedFrame($scale) {
         foreach($count in @(1,6,20)) {
             $combo.Items.Clear()
             $combo.Items.AddRange(@(1..$count | ForEach-Object { "Option $_" }))
+            # Keep the field and popup on screen together even at 200% scale.
+            if($count*$combo.ItemHeight+$form.Height -gt $area.Height) {
+                [void][DropdownProbe]::SendMessage($combo.Handle,0x1701,[IntPtr]$combo.MaxDropDownItems,[IntPtr]::Zero) # CB_SETMINVISIBLE
+            }
             $combo.SelectedIndex=0
             foreach($above in @($false,$true)) {
                 $form.Location=[Drawing.Point]::new($area.Left+32,$area.Top+8)

@@ -80,6 +80,14 @@ foreach ($scale in @(1.0,1.25,1.5,2.0)) {
                 }
                 'GameListsForm' { $form.AddRow('Installed','ExampleGame.exe','Watching',''); $form.FinishRows() }
             }
+            if($name -in 'ProfileSettingsForm','GameListsForm') {
+                # Size these resizable pages before scaling so Windows doesn't clip the scaled controls.
+                $available=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Height-($form.Height-$form.ClientSize.Height)
+                if($form.ClientSize.Height*$scale -gt $available) {
+                    $form.MinimumSize=[Drawing.Size]::Empty
+                    $form.ClientSize=[Drawing.Size]::new($form.ClientSize.Width,[Math]::Floor($available/$scale))
+                }
+            }
             $form.Scale([Drawing.SizeF]::new($scale,$scale)); $form.Font=[Drawing.Font]::new('Segoe UI',[single](10*$scale))
             $form.ShowInTaskbar=$false; $form.StartPosition='Manual'; $form.Location=[Drawing.Point]::new(-30000,-30000)
             $form.Show(); [Windows.Forms.Application]::DoEvents(); $form.PerformLayout()
