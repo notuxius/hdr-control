@@ -5,13 +5,10 @@ $installedScript = Join-Path $repo 'HdrSdrMenu.ps1'
 . (Join-Path $repo 'HdrTray.ps1')
 function Show-HdrNotification { }
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
-$savingText=([string][char]0x2193)+' Saving'+[char]0x2026
-function Wait-Saved($Panel) {
-    $wait=[Diagnostics.Stopwatch]::StartNew()
-    while ($Panel.Status.Text -eq $savingText -and $wait.ElapsedMilliseconds -lt 3000) {
-        [Windows.Forms.Application]::DoEvents()
-        [Threading.Thread]::Sleep(15)
-    }
+function Submit-Edit($Panel) {
+    # Flush the debounce just as the settings window does before calling the simulated tray.
+    $Panel.GetType().GetMethod('CommitEdits',[Reflection.BindingFlags]'NonPublic,Instance').Invoke($Panel,@())
+    Save-HdrBrightnessPanel ([LocalHdrMenu.MonitorBrightness]::Capture($Panel))
 }
 function Expect-Failure($Work, [string]$Message) {
     $failed=$false
@@ -208,6 +205,7 @@ try {
 
     $a.SdrWhiteLevel=2033
     $window=[LocalHdrMenu.SettingsForm]::new()
+    $overlay=$window.Controls['SaveStatus']
     $script:hdrTray.SettingsWindow=$window
     Update-HdrBrightnessPanel @($a,$b)
     Update-HdrBrightness @($a,$b)
@@ -243,30 +241,34 @@ try {
     Expect-Failure { [LocalHdrMenu.MonitorBrightness]::Capture($panel) } 'Invalid time accepted in brightness settings'
     Assert ($null -eq $script:hdrTray.Pending -and $script:launches.Count -eq $before) 'Invalid time started a brightness change'
     $panel.DayStart.Value=[DateTime]'2026-11-01T08:00:00'
-    Save-HdrBrightnessPanel ([LocalHdrMenu.MonitorBrightness]::Capture($panel))
+    Submit-Edit $panel
     Assert ($script:hdrTray.BrightnessPending.Level -eq 3033) 'Apply must use the effective Day level'
-    Assert ($panel.Status.Text -eq $savingText -and -not $panel.DaySlider.Enabled) 'The saving icon must appear when the controls are disabled'
+    Assert ($panel.Status.Text -like 'Current Windows level*' -and -not $panel.DaySlider.Enabled) 'The Windows level must remain readable during a save'
+    Assert ($overlay.Text -eq '') 'The overlay must delay its pending state'
+    [Threading.Thread]::Sleep(400)
+    [Windows.Forms.Application]::DoEvents()
+    Assert ($overlay.Text -ceq ('Saving'+[char]0x2026)) 'A slow save must show its pending state'
     $snapshots=@(Get-HdrBrightnessDisplays @($a,$b))
     Assert ($snapshots[0].Saving -and -not $snapshots[1].Saving -and $snapshots[1].Busy) 'Save feedback must identify the edited monitor'
     $script:hdrTray.Pending.HasExited=$true; $script:hdrTray.Pending.ExitCode=1
     Update-HdrTray
     Assert ((Get-HdrBrightnessPreference $key).Mode -eq 'Manual') 'Failed settings Apply replaced preferences'
-    Assert ($panel.Status.Text -like 'Current Windows level*' -and $panel.DaySlider.Enabled) 'A failed save must clear the saving icon without confirming'
-    Save-HdrBrightnessPanel ([LocalHdrMenu.MonitorBrightness]::Capture($panel))
+    Assert ($overlay.Text -eq '' -and $panel.Status.Text -like 'Current Windows level*' -and $panel.DaySlider.Enabled) 'A failed save must clear the overlay without confirming'
+    $panel.Enforce.Checked=$false
+    $panel.Enforce.Checked=$true
+    Submit-Edit $panel
     $script:hdrTray.Pending.HasExited=$true; $script:hdrTray.Pending.ExitCode=0
     Update-HdrTray
     $saved=Get-HdrBrightnessPreference $key
     Assert ($saved.Mode -eq 'Schedule' -and $saved.DayLevel -eq 3033 -and $saved.NightLevel -eq 1500 -and $saved.Enforce) 'Confirmed settings Apply lost schedule, exact levels, or enforcement'
     Assert ($null -eq (Get-HdrBrightnessPreference $otherKey)) 'Saving settings leaked to another monitor'
-    $savedText=([string][char]0x2713)+' Saved'
-    Wait-Saved $panel
-    Assert ($panel.Status.Text -eq $savedText -and $panel.DaySlider.Enabled) 'A confirmed save must replace the arrow with a checkmark'
+    Assert ($overlay.Text -ceq 'Saved' -and $panel.DaySlider.Enabled) 'A confirmed save must show a checkmark immediately'
     Update-HdrBrightnessPanel @($a,$b)
-    Assert ($panel.Status.Text -eq $savedText) 'A status poll erased the save confirmation'
+    Assert ($overlay.Text -ceq 'Saved' -and $panel.Status.Text -like 'Current Windows level*') 'A status poll erased the confirmation or Windows level'
     $oldEdit=[LocalHdrMenu.MonitorBrightness]::Capture($panel)
     $panel.Restore.Checked=-not $panel.Restore.Checked
     $window.AppliedBrightness($oldEdit)
-    Assert ($panel.Status.Text -ne $savedText) 'A stale completion confirmed a newer checkbox change'
+    Assert ($overlay.Text -eq '') 'A stale completion confirmed a newer checkbox change'
     $panel.LoadSettings(3033,1500,'Manual',480,1080,$false)
     $panel.Slider.Value=38
     Save-HdrBrightnessPanel ([LocalHdrMenu.MonitorBrightness]::Capture($panel))
@@ -284,16 +286,14 @@ try {
     Assert ((Get-HdrBrightnessPreference $key).Level -eq 4000) 'The final queued edit was not persisted'
     $a.SdrWhiteLevel=4000
     $panel.Restore.Checked=-not $panel.Restore.Checked
-    Save-HdrBrightnessPanel ([LocalHdrMenu.MonitorBrightness]::Capture($panel))
-    Assert ($panel.Status.Text -eq $savingText -and $panel.Slider.Enabled -and $null -eq $script:hdrTray.Pending) 'A quick preference save must show the arrow while controls stay available'
-    Wait-Saved $panel
-    Assert ($panel.Status.Text -eq $savedText) 'A preference-only save must show its checkmark'
+    Submit-Edit $panel
+    Assert ($overlay.Text -ceq 'Saved' -and $panel.Slider.Enabled -and $null -eq $script:hdrTray.Pending) 'Quick saves must skip the pending state and leave controls available'
     $wait=[Diagnostics.Stopwatch]::StartNew()
-    while ($panel.Status.Text -eq $savedText -and $wait.ElapsedMilliseconds -lt 3500) {
+    while ($overlay.Text -eq 'Saved' -and $wait.ElapsedMilliseconds -lt 3000) {
         [Windows.Forms.Application]::DoEvents()
         [Threading.Thread]::Sleep(20)
     }
-    Assert ($panel.Status.Text -like 'Current Windows level*') 'The saved checkmark did not return to the normal status'
+    Assert ($overlay.Text -eq '' -and $wait.ElapsedMilliseconds -ge 1350 -and $panel.Status.Text -like 'Current Windows level*') 'The confirmation did not hold and dismiss independently of the level'
     $b.HdrEnabled=$b.HdrActive=$false
     Update-HdrBrightnessPanel @($a,$b)
     $window.DisplayPicker.SelectedIndex=1

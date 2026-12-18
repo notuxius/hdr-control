@@ -560,12 +560,33 @@ function Get-HdrEditorMonitors($Profiles,[string[]]$SavedKeys=@()) {
 function Confirm-HdrSettingsSave([Action]$Confirmation=$script:hdrTray.SettingsWindow.SaveConfirmation) {
     if ($null -ne $Confirmation) { $Confirmation.Invoke() }
 }
+function Save-HdrGameRule($Rule,[string]$PreviousExecutable='') {
+    $profiles=Read-HdrProfiles
+    $previous=ConvertTo-HdrAppKey $PreviousExecutable
+    $key=ConvertTo-HdrAppKey $Rule.Executable
+    if (-not $key -or $Rule.Executable.StartsWith('!')) { throw 'Enter an executable name, such as Game.exe. Use the checkbox to exclude it.' }
+    if ($key -ne $previous) {
+        $lists=Get-HdrAppListState -Profiles $profiles
+        if ($lists.Custom.ContainsKey($key) -or $lists.Excluded.ContainsKey($key)) {
+            throw 'This game already has a local entry. Select it in Game lists to edit it.'
+        }
+    }
+    $oldRules=$profiles.Rules
+    $profiles.Rules=@($oldRules | Where-Object Id -ne $Rule.Id)+@($Rule)
+    Save-HdrProfiles $profiles
+    if ($previous -and $previous -ne $key) {
+        # A legacy name would reappear once its overriding rule moves to the new name.
+        try { Remove-HdrCustomFileEntry $previous }
+        catch { $profiles.Rules=$oldRules; Save-HdrProfiles $profiles; throw }
+    }
+}
 function Show-HdrGameRule([string]$Executable='', [string]$LaunchPath='', [Action]$Confirmation=$script:hdrTray.SettingsWindow.SaveConfirmation) {
     $form=$null
     try {
         $profiles=Read-HdrProfiles
         $existing=@($profiles.Rules | Where-Object { (ConvertTo-HdrAppKey $_.Executable) -eq (ConvertTo-HdrAppKey $Executable) })
         $rule=if ($existing.Count) { $existing[0] } else { New-HdrGameRule $Executable }
+        $originalId=$rule.Id
         if (-not $existing.Count -and $Executable) { $rule.Enabled=-not (Get-HdrAppListState -IncludeDisabledDefaults).Excluded.ContainsKey((ConvertTo-HdrAppKey $Executable)) }
         if ($LaunchPath -and -not $rule.LaunchPath) { $rule.LaunchPath=$LaunchPath }
         $form=[LocalHdrMenu.GameRuleForm]::new()
@@ -580,9 +601,14 @@ function Show-HdrGameRule([string]$Executable='', [string]$LaunchPath='', [Actio
                 $rule.Targets=@($form.SelectedTargets()); $rule.StartDelay=[int]$form.StartDelay.Value; $rule.ExitDelay=[int]$form.ExitDelay.Value
                 $rule.ExitPolicy=@('Default','Sdr','Restore')[$form.ExitPolicy.SelectedIndex]
                 $rule.LaunchPath=$form.LaunchPath.Text.Trim(); $rule.Arguments=$form.Arguments.Text; $rule.WorkingDirectory=$form.WorkingDirectory.Text.Trim()
-                $profiles=Read-HdrProfiles
-                $profiles.Rules=@($profiles.Rules | Where-Object Id -ne $rule.Id)+@($rule)
-                Save-HdrProfiles $profiles
+                $previous=$Executable
+                $rule.Id=$originalId
+                # Picking a launcher and entering a different game adds a rule without renaming the launcher.
+                if ($LaunchPath -and (ConvertTo-HdrAppKey $Executable) -ne (ConvertTo-HdrAppKey $rule.Executable)) {
+                    $previous=''
+                    $rule.Id=[Guid]::NewGuid().ToString('N')
+                }
+                Save-HdrGameRule $rule $previous
                 Confirm-HdrSettingsSave $Confirmation
                 Update-HdrGameListsPanel
                 Write-HdrDiagnostic 'SETTINGS' ('Saved game rule '+$rule.Executable)
@@ -646,22 +672,17 @@ function Show-HdrPresetEditor([string]$Id='') {
         foreach ($m in @(Get-HdrEditorMonitors $profiles @($preset.Displays | ForEach-Object Key))) {
             $saved=@($preset.Displays | Where-Object Key -eq $m.Key) | Select-Object -First 1
             $enabled=if ($null -ne $saved) {$saved.Enabled} elseif ($null -ne $m.Display) {$m.Display.HdrEnabled} else {$false}
-            $brightness=if ($null -ne $saved.Level) { [string](($saved.Level-1000)/50.0) } else { '' }
-            $form.AddDisplay($m.Key,$m.Name,($null -ne $saved),$enabled,$brightness)
+            $current=$m.Display.SdrWhiteLevel
+            if ($null -eq $current -and $script:hdrTray.LastBrightness) { $current=$script:hdrTray.LastBrightness[$m.Key] }
+            $form.AddDisplay($m.Key,$m.Name,($null -ne $saved),$enabled,$saved.Level,$current,[bool]$m.Display.BuiltIn)
         }
         while ($form.ShowDialog($script:hdrTray.SettingsWindow) -eq [Windows.Forms.DialogResult]::OK) {
             try {
-                [void]$form.Displays.EndEdit(); $targets=@()
-                foreach ($row in $form.Displays.Rows) {
-                    if (-not $row.Cells['Include'].Value) { continue }
-                    $level=$null; $percent=[string]$row.Cells['Brightness'].Value
-                    if (-not [string]::IsNullOrWhiteSpace($percent)) {
-                        $number=0.0
-                        if (-not [double]::TryParse($percent,[ref]$number) -or $number -lt 0 -or $number -gt 100 -or [double]::IsNaN($number)) { throw 'Brightness must be between 0 and 100, or blank.' }
-                        $level=[int][Math]::Round(1000+50*$number)
+                $targets=@(foreach ($display in $form.Displays.Items) {
+                    if ($display.Included) {
+                        [pscustomobject]@{Key=$display.Key;Enabled=$display.Enabled;Level=$display.Level}
                     }
-                    $targets+=[pscustomobject]@{Key=[string]$row.Tag;Enabled=[bool]$row.Cells['Enabled'].Value;Level=$level}
-                }
+                })
                 $preset.Name=$form.PresetName.Text.Trim(); $preset.Displays=$targets
                 $profiles=Read-HdrProfiles; $profiles.Presets=@($profiles.Presets | Where-Object Id -ne $preset.Id)+@($preset)
                 Save-HdrProfiles $profiles; Confirm-HdrSettingsSave; Update-HdrProfileSettings; return

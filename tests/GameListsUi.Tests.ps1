@@ -24,23 +24,43 @@ function Send-ListMouse($List,$Point,$Down,$Up,$Button) {
 function Assert($Condition,$Message) { if(-not $Condition){throw $Message} }
 function Assert-EmptyGamePage($Tabs,$Index) {
     $Tabs.SelectedIndex=$Index
-    $visible=@($Tabs.TabPages[$Index].Controls | Where-Object Visible)
+    $visible=@($Tabs.TabPages[$Index].Controls | Where-Object { $_.Visible -and $_.Dock -eq 'Fill' })
     $messages=@('No games detected yet.','No community games to show.','Your custom list is empty.')
+    if($Index -eq 2) {
+        $hint=$visible[0].Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Visible }
+        Assert ($visible[0] -is [Windows.Forms.ListView] -and $hint.Text.StartsWith($messages[2]) -and $hint.Text.Contains('Choose Add game')) 'Empty Custom must point to Add game'
+        Assert (!@($visible[0].Controls | Where-Object { $_ -is [Windows.Forms.Button] }).Count) 'Custom must not duplicate Add game in the header'
+        return
+    }
     Assert ($visible.Count -eq 1 -and $visible[0] -is [Windows.Forms.Label] -and $visible[0].Text.StartsWith($messages[$Index])) "Empty game tab $Index must show only its message"
 }
 function Click-Header($List,$Column,[switch]$Checkbox) {
     $header=[GameListInput]::SendMessage($List.Handle,0x101f,[IntPtr]0,[IntPtr]0)
-    $x=if($Checkbox) { 12 } elseif($Column -eq 0) { $List.Columns[0].Width-9 } else { $List.Columns[$Column].Width -shr 1 }
+    $x=if($Column -eq 0 -and !$Checkbox) { $List.Columns[0].Width-7 } else { $List.Columns[$Column].Width -shr 1 }
     for($i=0;$i -lt $Column;$i++) { $x+=$List.Columns[$i].Width }
     Send-ListMouse ([pscustomobject]@{Handle=$header}) ([Drawing.Point]::new($x,8)) 0x201 0x202 1
 }
 function Check-RowActionsFit($List) {
-    Assert ($List.Columns[$List.Columns.Count-1].Text -eq 'More') 'Row actions must have a More column header'
+    Assert ($List.Columns[$List.Columns.Count-1].Text -eq 'Actions') 'Incorrect row actions header'
     $style=[GameListInput]::GetWindowLong($List.Handle,-16)
     Assert (-not ($style -band 0x100000)) "Horizontal scrollbar on $($List.AccessibleName)"
     $dots=$List.TopItem.SubItems[$List.Columns.Count-1].Bounds
     Assert ($dots.Width -gt 0 -and $dots.Left -ge 0 -and $dots.Right -eq $List.ClientSize.Width) "Row menu must reach the edge of $($List.AccessibleName)"
     Assert ($List.Left -eq 0 -and $List.Top -eq 0 -and $List.Width -eq $List.Parent.ClientSize.Width) 'Game list must fill the tab width without padding'
+}
+function Assert-CenteredIcons($Image,$Left,$Right,$Top,$Bottom,$Name) {
+    # Both ends of each group use the teal palette, including the three-dot button.
+    $first=$Right; $last=$Left-1
+    for($x=$Left;$x -lt $Right;$x++) {
+        for($y=$Top;$y -lt $Bottom;$y++) {
+            $pixel=$Image.GetPixel($x,$y)
+            if($pixel.G -gt 130 -and $pixel.G -gt $pixel.R+30) {
+                $first=[Math]::Min($first,$x); $last=$x
+                break
+            }
+        }
+    }
+    Assert ($last -ge $first -and [Math]::Abs(($first-$Left)-($Right-1-$last)) -le 2) "$Name is missing or off center ($first..$last in $Left..$Right)"
 }
 function Wait-ForSingleClick {
     $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -48,6 +68,10 @@ function Wait-ForSingleClick {
         [Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 10
     }
+}
+function Assert-GameRowMenu($Menu,$Toggle) {
+    $commands=@($Menu.Items | Where-Object { $_.Available -and $_ -is [Windows.Forms.ToolStripMenuItem] } | ForEach-Object Text)
+    Assert (($commands -join '|') -eq "$Toggle|Launch with HDR|Create shortcut") "Unexpected game menu actions: $commands"
 }
 function Check-MenuCorners($Menu) {
     if ([Windows.Forms.SystemInformation]::HighContrast) { return }
@@ -84,7 +108,17 @@ try {
     $form.ShowInTaskbar=$false; $form.StartPosition='Manual'; $form.Location=[Drawing.Point]::new(-30000,-30000)
     $form.Show(); [Windows.Forms.Application]::DoEvents()
     $tabs=@($form.Controls | Where-Object {$_ -is [LocalHdrMenu.DialogTabs]})[0]
-    foreach($index in 0..2) { Assert-EmptyGamePage $tabs $index }
+    $add=$form.AddGameButton
+    $script:created=0
+    $add.add_Click({$script:created++})
+    foreach($index in 0..2) {
+        Assert-EmptyGamePage $tabs $index
+        Assert ($add.Visible -eq ($index -eq 2)) "Add game visibility is wrong on empty tab $index"
+        Assert ($form.AddRunningButton.Visible) "Add running game missing on empty tab $index"
+    }
+    Assert ($add.Enabled -and $add.Text -eq 'Add game' -and $add.Parent -eq $form) 'Custom must offer Add game'
+    $add.PerformClick()
+    Assert ($tabs.SelectedIndex -eq 2 -and $script:created -eq 1) 'Add game must open the editor once in Custom'
     $form.ClearRows()
     for($i=799;$i -ge 0;$i--) {$form.AddRow('Installed',('Game{0:D4}.exe' -f $i),'Watching','')}
     $form.AddRow('Auto-detected','Detected.exe','Watching','2026-11-01')
@@ -107,8 +141,10 @@ try {
         $times+=$watch.Elapsed.TotalMilliseconds
         Assert (@($tabs.TabPages | Where-Object Visible).Count -eq 1) 'Tab switch must show exactly one page'
         Assert ($lists[$index].Visible -and -not @($tabs.TabPages[$index].Controls | Where-Object {$_ -is [Windows.Forms.Label] -and $_.Visible}).Count) 'Populated tab must show its table without the empty hint'
+        Assert ($add.Visible -eq ($index -eq 2) -and $form.AddRunningButton.Visible) "Wrong Add buttons on populated tab $index"
+        Assert ($lists[$index].AccessibleDescription.Contains('Insert to add') -eq $add.Visible) "Insert hint disagrees with Add game on tab $index"
         Check-RowActionsFit $lists[$index]
-        # More takes the extra width when there is no scrollbar.
+        # Actions takes the extra width when there is no scrollbar.
         $widths=($lists[$index].Columns.Width[0..3] -join ',')
         if($times.Count -eq 1) { $expectedWidths=$widths }
         Assert ($widths -eq $expectedWidths) "Column widths changed on tab $index ($widths vs $expectedWidths)"
@@ -117,7 +153,7 @@ try {
     Assert ($blankTransitions.Count -eq 0) 'Previous page disappeared before the selected page was visible'
     Assert ($maximum -lt 750) ('Tab switch stalled for '+[Math]::Round($maximum)+' ms')
     $defaults=$lists[1]
-    Assert ($defaults.Columns[0].Text -eq [char]0x2611 -and $defaults.Columns[0].Width -le 3*$defaults.Font.Height) 'Checkbox header should fit its two icons without a text label'
+    Assert ($defaults.Columns[0].Text -eq [char]0x2611 -and $defaults.Columns[0].Width -le 2.25*$defaults.Font.Height) 'The checkbox column should stay compact'
     Assert ($defaults.Items.Count -eq 800) 'All games must be reachable in a single scroll range'
     $initialHeight=$form.Height
     foreach($height in @($initialHeight,($initialHeight+17),$initialHeight)) {
@@ -140,6 +176,11 @@ try {
             $defaults.DrawToBitmap($bitmap,$defaults.ClientRectangle)
             $right=$defaults.Columns[0].Width+$defaults.Columns[1].Width
             $headerHeight=$defaults.GetItemRect(0).Top
+            $checkRight=$defaults.Columns[0].Width-2
+            Assert-CenteredIcons $bitmap 0 $checkRight 0 $headerHeight 'Header checkbox'
+            Assert-CenteredIcons $bitmap 0 $checkRight $headerHeight $defaults.GetItemRect(0).Bottom 'Row checkbox'
+            $more=$defaults.Items[0].SubItems[4].Bounds
+            Assert-CenteredIcons $bitmap $more.Left $more.Right $more.Top $more.Bottom 'Installed actions'
             $edge=[LocalHdrMenu.DialogTheme]::Border.ToArgb()
             for($y=0;$y -lt $defaults.GetItemRect(1).Bottom;$y++) {
                 Assert ($bitmap.GetPixel($right-2,$y).ToArgb() -eq $edge) "Gap in the column divider at y=$y"
@@ -184,11 +225,44 @@ try {
     $defaults.SelectedIndices.Add($match.Index); $defaults.EnsureVisible($match.Index)
     [Windows.Forms.Application]::DoEvents()
     Assert ($form.SelectedExecutable -eq 'Game0799.exe' -and $form.LaunchButton.Enabled -and $form.ShortcutButton.Enabled) 'Selected offscreen game is not available to actions'
+    $menu=$form.GetType().GetField('itemMenu','Instance,NonPublic').GetValue($form)
+    $actionWidth=[LocalHdrMenu.DialogListView].GetProperty('ActionWidth',[Reflection.BindingFlags]'Instance,NonPublic').GetValue($defaults)
+    $form.EditRuleButton.add_Click({$script:edits+=@($form.SelectedExecutable)})
+    $form.RemoveButton.add_Click({$script:removed=$form.SelectedExecutable})
+    foreach($index in 1,0) {
+        $tabs.SelectedIndex=$index
+        $games=$lists[$index]
+        [void][GameListInput]::SendMessage($games.Handle,0x100,[IntPtr]45,[IntPtr]0)
+        Assert ($tabs.SelectedIndex -eq $index -and $script:created -eq 1) "Insert must not add a game on tab $index"
+        $item=if($index -eq 1){$match}else{$games.Items[0]}
+        $expected=$item.SubItems[1].Text
+        $actions=$item.SubItems[4].Bounds
+        $x=$actions.Left+($actions.Width -shr 1)
+        $y=$actions.Top+($actions.Height -shr 1)
+        $script:edits=@(); $script:removed=''
+        Send-ListMouse $games ([Drawing.Point]::new($x-$actionWidth,$y)) 0x201 0x202 1
+        Send-ListMouse $games ([Drawing.Point]::new($x,$y)) 0x201 0x202 1
+        Assert ($script:edits.Count -eq 1 -and $script:edits[0] -eq $expected -and $script:removed -eq $expected -and !$menu.Visible) "Edit or Delete missed $expected"
+        Send-ListMouse $games ([Drawing.Point]::new($x+$actionWidth,$y)) 0x201 0x202 1
+        Assert ($menu.Visible -and $form.SelectedExecutable -eq $expected) "More missed $expected"
+        Assert-GameRowMenu $menu 'Disable game'
+        $menu.Close()
+        Send-ListMouse $games ([Drawing.Point]::new(64,$y)) 0x204 0x205 2
+        Assert ($menu.Visible -and $form.SelectedExecutable -eq $expected) "Right-click missed $expected"
+        Assert-GameRowMenu $menu 'Disable game'
+        $menu.Close()
+        $script:edits=@(); $script:removed=''
+        [void][GameListInput]::SendMessage($games.Handle,0x100,[IntPtr]113,[IntPtr]0)
+        [void][GameListInput]::SendMessage($games.Handle,0x100,[IntPtr]46,[IntPtr]0)
+        Assert ($script:edits[0] -eq $expected -and $script:removed -eq $expected) "F2 or Delete stopped working after More on $expected"
+    }
     $tabs.SelectedIndex=2
     Assert ($form.SelectedExecutable -eq '' -and -not $form.LaunchButton.Enabled) 'A different tab reused the previous tab selection'
     $lists[2].SelectedIndices.Add(0)
     Assert ($form.SelectedExecutable -eq 'Custom.exe') 'Custom tab selection is incorrect'
     $list=$lists[2]
+    [void][GameListInput]::SendMessage($list.Handle,0x100,[IntPtr]45,[IntPtr]0)
+    Assert ($script:created -eq 2) 'Insert in Custom must trigger Add game once'
     if(-not [Windows.Forms.SystemInformation]::HighContrast) {
         [void]$list.Focus()
         $list.Items[0].Focused=$true
@@ -199,9 +273,10 @@ try {
             $selection=[LocalHdrMenu.DialogTheme]::Selection.ToArgb()
             $pageColor=$list.Parent.BackColor.ToArgb()
             $actionsLeft=$list.Items[0].SubItems[4].Bounds.Left
+            Assert-CenteredIcons $bitmap $actionsLeft $list.ClientSize.Width $row.Top $row.Bottom 'Custom actions'
             $edge=[LocalHdrMenu.DialogTheme]::Border.ToArgb()
             for($y=0;$y -lt $list.GetItemRect(1).Bottom;$y++) {
-                Assert ($bitmap.GetPixel($actionsLeft-2,$y).ToArgb() -eq $edge) "Gap in the More column divider at y=$y"
+                Assert ($bitmap.GetPixel($actionsLeft-2,$y).ToArgb() -eq $edge) "Gap in the Actions column divider at y=$y"
             }
             foreach($y in $list.GetItemRect(1).Bottom,($list.ClientSize.Height-1)) {
                 for($x=0;$x -lt $list.ClientSize.Width;$x++) {
@@ -218,7 +293,7 @@ try {
     }
     Assert (($list.Columns.Width[0..3] -join ',') -eq ($defaults.Columns.Width[0..3] -join ',')) 'Column dividers moved between tabs after resize'
     $script:toggle=''; $form.add_EnableRequested({param($exe,$enable) $script:toggle="$exe=$enable"})
-    $script:edits=@(); $form.EditRuleButton.add_Click({$script:edits+=@($form.SelectedExecutable)})
+    $script:edits=@()
     foreach ($i in 0,1) {
         $row=$list.GetItemRect($i)
         $label=[Drawing.Point]::new(64,$row.Top+($row.Height -shr 1))
@@ -240,29 +315,40 @@ try {
     Assert ($tabs.TabPages[2].Text -eq 'Custom (2/2)') 'Checking a game must increase the enabled count'
     $row=$list.GetItemRect(0); $point=[Drawing.Point]::new(64,$row.Top+($row.Height -shr 1))
     Send-ListMouse $list $point 0x204 0x205 2
-    $menu=$form.GetType().GetField('itemMenu','Instance,NonPublic').GetValue($form)
     Assert ($menu.Visible -and $form.SelectedExecutable -eq 'Custom.exe' -and $menu.Items[0].Text -eq 'Disable game') 'Right-click did not open actions for the clicked game'
+    Assert-GameRowMenu $menu 'Disable game'
     Check-MenuCorners $menu
-    $script:removed=''; $form.RemoveButton.add_Click({$script:removed=$form.SelectedExecutable})
-    $menu.Items[$menu.Items.Count-1].PerformClick()
-    Assert ($script:removed -eq 'Custom.exe') 'Menu remove acted on the wrong game'
+    $form.LaunchButton.add_Click({$script:launched=$form.SelectedExecutable})
+    $form.LaunchButton.PerformClick()
+    Assert ($script:launched -eq 'Custom.exe') 'Right-click launch acted on the wrong game'
     $menu.Close()
     $dots=$list.Items[1].SubItems[$list.Columns.Count-1].Bounds
-    $point=[Drawing.Point]::new($dots.Left+($dots.Width -shr 1),$dots.Top+($dots.Height -shr 1))
+    $point=[Drawing.Point]::new($dots.Left+($dots.Width -shr 1)+$actionWidth,$dots.Top+($dots.Height -shr 1))
+    [void][GameListInput]::SendMessage($list.Handle,0x200,[IntPtr]0,[IntPtr]($point.X -bor ($point.Y -shl 16)))
+    Assert ($list.Cursor -eq [Windows.Forms.Cursors]::Hand) 'The three-dot button needs the same hover feedback as Edit and Delete'
     Send-ListMouse $list $point 0x201 0x202 1
     Assert ($menu.Visible -and $form.SelectedExecutable -eq 'Other.exe') 'Row menu did not open for the clicked game'
     Check-MenuCorners $menu
-    $commands=@($menu.Items | Where-Object { $_.Available -and $_ -is [Windows.Forms.ToolStripMenuItem] } | ForEach-Object Text)
-    Assert (($commands -join '|') -eq 'Disable game|Game settings|Launch with HDR|Create shortcut|Remove game') 'Unexpected three-dot menu actions'
-    $form.RemoveButton.PerformClick()
-    Assert ($script:removed -eq 'Other.exe') 'Row menu acted on the previously selected game'
+    Assert-GameRowMenu $menu 'Disable game'
+    $form.ShortcutButton.add_Click({$script:shortcut=$form.SelectedExecutable})
+    $form.ShortcutButton.PerformClick()
+    Assert ($script:shortcut -eq 'Other.exe') 'Row menu acted on the previously selected game'
     $menu.Close()
+    $script:removed=''
+    $editPoint=[Drawing.Point]::new(($point.X-2*$actionWidth),($point.Y-$dots.Height))
+    $deletePoint=[Drawing.Point]::new(($point.X-$actionWidth),$point.Y)
+    Send-ListMouse $list $editPoint 0x201 0x202 1
+    Send-ListMouse $list $deletePoint 0x201 0x202 1
+    Assert ($script:edits.Count -eq 3 -and $script:edits[-1] -eq 'Custom.exe' -and $script:removed -eq 'Other.exe' -and !$menu.Visible) 'Icons must act on their own row without opening More'
+    $list.SelectedIndices.Clear()
+    Assert (!$form.EditRuleButton.Enabled -and !$form.RemoveButton.Enabled) 'Custom actions retained a cleared selection'
     Send-ListMouse $list $point 0x201 0x202 1
     $menu.Items[0].PerformClick()
     Assert ($script:toggle -eq 'Other.exe=False' -and -not $list.Items[1].Checked) 'Three-dot menu did not disable the clicked game'
     $menu.Close()
     Send-ListMouse $list $point 0x201 0x202 1
     Assert ($menu.Visible -and $menu.Items[0].Text -eq 'Enable game') 'Disabled game must offer Enable game'
+    Assert-GameRowMenu $menu 'Enable game'
     $menu.Items[0].PerformClick()
     Assert ($script:toggle -eq 'Other.exe=True' -and $list.Items[1].Checked) 'Three-dot menu did not re-enable the clicked game'
     $menu.Close()
@@ -330,8 +416,21 @@ try {
     $form.ClearRows()
     $form.AddRow('Auto-detected','A.exe','Watching',([datetime]'2026-01-01').ToString('g'))
     $form.AddRow('Auto-detected','Z.exe','Watching',([datetime]'2025-12-31').ToString('g'))
+    $form.AddRow('Installed','Community.exe','Watching','',$true,$false)
+    $form.AddRow('Custom','Protected.exe','Watching','',$true,$false)
     $form.FinishRows()
     Assert ($lists[0].Items[0].SubItems[1].Text -eq 'Z.exe') 'Refresh must retain chronological date sorting'
+    foreach($index in 1,2) {
+        $tabs.SelectedIndex=$index
+        $list=$lists[$index]
+        $list.SelectedIndices.Add(0)
+        $script:removed=''
+        $actions=$list.Items[0].SubItems[4].Bounds
+        $trash=[Drawing.Point]::new(($actions.Left+($actions.Width -shr 1)),($actions.Top+($actions.Height -shr 1)))
+        Send-ListMouse $list $trash 0x201 0x202 1
+        [void][GameListInput]::SendMessage($list.Handle,0x100,[IntPtr]46,[IntPtr]0)
+        Assert (!$form.RemoveButton.Enabled -and !$script:removed) "Disabled removal must block the trash icon and Delete key on tab $index"
+    }
     'PASS: 800-game tab switching (max '+[Math]::Round($maximum,1)+' ms), search, per-tab selection/scroll, actions, empty tabs, and refresh.'
 } finally {$form.Dispose()}
 
@@ -383,9 +482,14 @@ try {
             $notifications=$window.Controls.Find('ShowNotifications',$true)[0]
             Assert ($notifications -is [Windows.Forms.CheckBox] -and $notifications.Visible -and $notifications.Checked -eq (-not $reopen)) 'Settings must default to showing notifications and restore the saved preference'
             Assert ($startup.Visible -and $startup.Parent -eq $notifications.Parent -and $startup.Top -eq $notifications.Top -and $startup.Right -le $notifications.Left) 'Start with Windows must sit to the left of Show notifications on the same row'
-            $edit=$window.Games.EditCustomButton
-            $gap=$edit.Left-$window.Games.UpdateCommunityButton.Right
-            Assert ($notifications.Parent -eq $close.Parent -and $notifications.Right -lt $close.Left -and $startup.Left-$edit.Right -ge $gap) 'Settings checkboxes crowd the footer actions at minimum width'
+            $add=$window.Games.AddGameButton
+            Assert (!$add.Visible) 'Add game must start hidden on Auto-detected'
+            $tabs.SelectedIndex=2
+            Assert ($add.Visible -and $add.Left -gt $window.Games.UseCommunityApps.Right -and $add.Right -lt $window.Games.AddRunningButton.Left) 'Add game must fit between the community checkbox and Add running game'
+            $community=$window.Controls.Find('CommunityUpdateStatus',$true)[0]
+            $copy=$window.Controls.Find('DiagnosticsStatus',$true)[0]
+            Assert ($community.Parent -eq $window.Games.UpdateCommunityButton.Parent -and $community.Bounds -eq $copy.Bounds -and $community.Parent.Bounds -eq $copy.Parent.Bounds) 'Community and clipboard confirmations must share the same footer position'
+            Assert ($notifications.Parent -eq $close.Parent -and $notifications.Right -lt $close.Left -and $startup.Left -ge $community.Right) 'Settings checkboxes crowd the footer actions at minimum width'
             foreach($check in $startup,$notifications) {
                 $graphics=$check.CreateGraphics()
                 try {

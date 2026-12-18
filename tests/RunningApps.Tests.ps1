@@ -16,11 +16,13 @@ public static class PickerProbe {
     [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct CursorInfo { public int Size,Flags; public IntPtr Cursor; public Point Position; }
+    [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo info);
 
     public static string Pick(IntPtr target, string action) {
         using(var settings=new Form {StartPosition=FormStartPosition.Manual,Bounds=new Rectangle(140,180,360,220)})
         using(var timer=new Timer {Interval=500}) {
-            int tick=0,prompts=0;
+            int tick=0,prompts=0,hovered=0;
             bool completed=false,restored=false,sent=false,clickedDesktop=false;
             string path=null,failure=null;
             var targetPoint=new Point(230,270);
@@ -31,16 +33,36 @@ public static class PickerProbe {
                 completed=true;
                 restored=settings.Visible;
                 path=result;
-                settings.Close();
             })) {
                 timer.Tick+=delegate {
                     if(++tick>=20) { settings.Close(); return; }
+                    var cursor=new CursorInfo {Size=Marshal.SizeOf(typeof(CursorInfo))};
+                    if(!GetCursorInfo(ref cursor)) { failure="Cannot read the desktop cursor."; settings.Close(); return; }
+                    if(completed) {
+                        if(cursor.Cursor==Cursors.Hand.Handle) failure="Hand cursor stayed active after "+action+".";
+                        settings.Close();
+                        return;
+                    }
                     if(!sent && prompts>0) {
                         foreach(Form form in Application.OpenForms) {
                             if(form.Visible) failure="A picker window appeared.";
                         }
                         if(failure!=null) { settings.Close(); return; }
-                        if(GetAncestor(WindowFromPoint(targetPoint),2)!=target) return;
+                        if(hovered!=prompts) {
+                            hovered=prompts;
+                            System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+                                // Move the mouse first so Windows exits touch cursor suppression.
+                                mouse_event(1,1,0,0,UIntPtr.Zero);
+                                Cursor.Position=targetPoint;
+                            });
+                            return;
+                        }
+                        if(cursor.Position!=targetPoint || (cursor.Flags&1)==0 || cursor.Cursor!=Cursors.Hand.Handle) {
+                            failure=String.Format("Expected a visible hand on prompt {0}. Position {1}, flags {2}, cursor {3} (hand {4}), window {5} (picker {6}, game {7}).",
+                                prompts,cursor.Position,cursor.Flags,cursor.Cursor,Cursors.Hand.Handle,GetAncestor(WindowFromPoint(targetPoint),2),picker.Handle,target);
+                            settings.Close();
+                            return;
+                        }
                         if(action=="escape") {
                             sent=true;
                             System.Threading.ThreadPool.QueueUserWorkItem(delegate {
@@ -64,8 +86,8 @@ public static class PickerProbe {
             }
             if(failure!=null) throw new Exception(failure);
             bool targetOpen=IsWindow(target);
-            if(!completed || !restored || !targetOpen) {
-                IntPtr window=GetAncestor(WindowFromPoint(targetPoint),2);
+            IntPtr window=GetAncestor(WindowFromPoint(targetPoint),2);
+            if(!completed || !restored || !targetOpen || window!=target) {
                 throw new Exception(String.Format("Picker {0} did not finish as expected. Completed: {1}. Settings restored: {2}. Target open: {3}. Prompts: {4}. Sent final input: {5}. Window at target point: {6} (expected {7}).",
                     action,completed,restored,targetOpen,prompts,sent,window,target));
             }
@@ -122,7 +144,7 @@ using System.Windows.Forms;
 public static class ClickTarget {
     [STAThread] public static void Main() {
         using(var form=new Form {Text="Game window fixture",StartPosition=FormStartPosition.Manual,Bounds=new Rectangle(160,200,320,180)}) {
-            var child=new Panel {Dock=DockStyle.Fill};
+            var child=new Panel {Dock=DockStyle.Fill,Cursor=Cursors.IBeam};
             child.MouseDown+=delegate { File.WriteAllText(Application.ExecutablePath+".click","clicked"); };
             form.Controls.Add(child);
             Application.Run(form);
@@ -145,7 +167,7 @@ public static class ClickTarget {
         Assert (!$cancelledPath) "$action should cancel without selecting an executable"
     }
     Assert (!(Test-Path -LiteralPath $clickLog)) 'A selection or cancellation click went through to the target'
-    'PASS: no picker window, left-click selects after retry, right-click and Escape restore Settings, and clicks do not reach the target.'
+    'PASS: hand cursor while picking and retrying, normal cursor on exit, no picker window, left-click selects, right-click and Escape cancel, and clicks do not reach the target.'
 } finally {
     if($target) {
         if(!$target.HasExited) {$target.Kill();$target.WaitForExit()}

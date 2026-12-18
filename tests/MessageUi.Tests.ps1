@@ -30,22 +30,31 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
                 Assert ($label.Text -eq "Version: $version") 'About version is missing'
                 $update=$form.CheckUpdates
                 $daily=$form.AutoCheckUpdates
+                Assert ($form.Width -le [Windows.Forms.Screen]::FromControl($form).WorkingArea.Width) 'About must fit the screen width'
+                if($scale -eq 2.0 -and $form.Width -gt 1024) { $form.Width=1024 }
                 Assert ($icon.GetValue($update).ToString() -eq 'Update') 'About must show the update icon'
                 $busy=[Windows.Forms.TextRenderer]::MeasureText('Checking for updates...',$update.Font,[Drawing.Size]::Empty,[Windows.Forms.TextFormatFlags]'SingleLine,NoPadding')
                 Assert ($busy.Width + 34*$scale -le $update.ClientSize.Width) "Checking for updates and its icon must fit at scale $scale"
                 Assert ($daily.Left -ge $update.Right -and $daily.Right -le $form.AcceptButton.Left -and $daily.Top -eq $update.Top -and
                     $daily.Width -ge ([Windows.Forms.TextRenderer]::MeasureText($daily.Text,$daily.Font).Width + 32*$scale)) 'Daily update checkbox must fit beside the update button'
+                $ok=[Windows.Forms.TextRenderer]::MeasureText('OK',$form.AcceptButton.Font,[Drawing.Size]::Empty,[Windows.Forms.TextFormatFlags]'SingleLine,NoPadding')
+                Assert ($ok.Width + 34*$scale -le $form.AcceptButton.ClientSize.Width) "OK and its icon must fit at scale $scale"
                 Assert ($update.Parent -eq $footer -and $footer.Bottom -eq $form.ClientSize.Height -and $update.Left -eq $footer.Padding.Left -and $update.Top -eq $form.AcceptButton.Top -and $update.Right -lt $form.AcceptButton.Left) 'Update button should sit at the bottom left, aligned with OK'
                 $form.SetUpToDate($true)
                 $status=$form.Controls.Find('UpdateStatus',$true)[0]
                 Assert ($status.TextAlign -eq 'MiddleLeft') 'Update confirmation text must be left aligned'
                 $size=$status.GetPreferredSize([Drawing.Size]::Empty)
-                Assert ($footer.RowCount -eq 2 -and $status.Parent -eq $footer -and $status.Left -eq $update.Left -and $status.Bottom -eq $update.Top -and $status.Width -ge $size.Width -and $status.Height -ge $size.Height) 'Update confirmation must fit directly above the update button'
+                Assert ($status.Parent -eq $label.Parent -and $status.Left -gt $label.Right -and $status.Top -eq $label.Top -and
+                    $status.Width -ge $size.Width -and $status.Height -ge $size.Height -and $status.Right -le $status.Parent.ClientSize.Width) "Update confirmation must fit beside the version at scale $scale"
                 $form.SetUpToDate($false)
                 Assert ($status.Text -eq '') 'A new check should clear the previous result'
-                Assert ($links.Count -eq 1 -and $links[0].TabStop -and $links[0].AccessibleRole -eq 'Link') 'About needs a keyboard-accessible GitHub link'
+                $form.SetAvailableVersion('1.10.0')
+                Assert ($status.Right -le $form.MessageText.Parent.Parent.ClientSize.Width -and $status.Width -ge $status.PreferredWidth) "Available version must fit at scale $scale"
+                $form.SetAvailableVersion('')
+                Assert ($links.Count -eq 1 -and $links[0] -is [Windows.Forms.LinkLabel] -and $links[0].LinkBehavior -eq 'AlwaysUnderline' -and
+                    $links[0].TabStop -and $links[0].AccessibleRole -eq 'Link') 'About needs an underlined, keyboard-accessible GitHub link'
                 Assert ($form.ActiveControl -eq $form.AcceptButton) 'About should open with focus on OK'
-                Assert ($links[0].Top -ge $form.MessageText.Bottom) 'GitHub link overlaps About text'
+                Assert ($links[0].Top -ge $form.MessageText.Bottom -and $links[0].Bottom -le $form.MessageText.Parent.Parent.ClientSize.Height) "GitHub link must fit below the About text at scale $scale"
             } else { Assert ($links.Count -eq 0 -and $null -eq $logo) 'Unexpected GitHub link or app logo outside About' }
             foreach($button in $footer.Controls) {
                 if($button -is [LocalHdrMenu.DialogButton] -and $button.DialogResult -in 'No','Cancel') {

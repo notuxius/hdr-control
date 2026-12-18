@@ -45,8 +45,8 @@ namespace LocalHdrMenu {
             base.Dispose(disposing);
             if(disposing && windowIcon!=null) windowIcon.Dispose();
         }
-        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window,int index);
-        [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr window,int index,int value);
+        [DllImport("user32.dll")] internal static extern int GetWindowLong(IntPtr window,int index);
+        [DllImport("user32.dll")] internal static extern int SetWindowLong(IntPtr window,int index,int value);
         internal void PaintTabChange(Action change) {
             const int extendedStyle=-20, composited=0x02000000;
             var window=Handle;
@@ -62,6 +62,7 @@ namespace LocalHdrMenu {
             }
         }
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int size);
+        [DllImport("dwmapi.dll")] protected static extern int DwmFlush();
         internal static bool DisableWindowTransitions(IntPtr window) {
             int disabled=1;
             return DwmSetWindowAttribute(window,3 /* DWMWA_TRANSITIONS_FORCEDISABLED */,ref disabled,sizeof(int))==0;
@@ -92,6 +93,13 @@ namespace LocalHdrMenu {
             footer.Controls.Add(close); Controls.Add(footer); CancelButton=close;
             return footer;
         }
+        internal static SaveStatusLabel AddFooterAction(Panel footer,Button button,string statusName) {
+            button.SetBounds(0,SettingsMargin,220,38);
+            var status=new SaveStatusLabel {Name=statusName,Tag="muted"};
+            status.SetBounds(button.Right+16,button.Top,200,button.Height);
+            footer.Controls.AddRange(new Control[]{button,status});
+            return status;
+        }
         protected override void OnHandleCreated(EventArgs e) {
             // Hide the frame as well as the body before Windows can display either.
             Cloak(true);
@@ -111,13 +119,21 @@ namespace LocalHdrMenu {
             if(opening && IsHandleCreated && Visible) BeginInvoke(new MethodInvoker(Reveal));
         }
         void Reveal() {
-            if(IsDisposed || !IsHandleCreated || !Visible || !cloaked) return;
+            if(IsDisposed || !IsHandleCreated || !Visible || (!cloaked && Opacity!=0)) return;
             try {
                 PerformLayout();
                 // Paint the frame and all child HWNDs into the hidden DWM surface.
                 // INVALIDATE | ERASE | ALLCHILDREN | UPDATENOW | FRAME
                 RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0585);
-            } finally { if(!IsDisposed && IsHandleCreated) Cloak(false); }
+            } finally {
+                if(!IsDisposed && IsHandleCreated) {
+                    if(Opacity==0) {
+                        Opacity=1;
+                        DwmFlush(); // Let the opaque surface catch up with the title bar before uncloaking.
+                    }
+                    Cloak(false);
+                }
+            }
         }
         // Native lists manage their own paint buffers. Compositing the entire
         // HWND tree delays presenting those buffers during scrolling/selection.
@@ -182,14 +198,12 @@ namespace LocalHdrMenu {
         public void Step(int amount) { Value=Value+amount; Editor.Focus(); Editor.SelectAll(); }
         protected override void OnLayout(LayoutEventArgs e) {
             base.OnLayout(e); if(decrease==null || increase==null) return;
-            int side=ReservedWidth/2,pad=Math.Max(2,(int)Math.Round(4*Font.Size/10f)),gap=Math.Max(2,pad/2);
-            decrease.SetBounds(Width-2*side-pad,pad,side-gap,Height-2*pad); increase.SetBounds(Width-side-pad,pad,side,Height-2*pad);
+            int side=ReservedWidth/2,pad=Math.Max(2,(int)Math.Round(4*Font.Size/10f));
+            decrease.SetBounds(Width-2*side-pad,pad,side,Height-2*pad);
+            increase.SetBounds(Width-side-pad,pad,side,Height-2*pad);
         }
     }
     public static class DialogTheme {
-        internal const string SavingCaption="Saving\u2026", SavingText="\u2193 "+SavingCaption;
-        internal const string SavedText="\u2713 Saved";
-        internal const int SavedMilliseconds=2000;
         public static readonly Color Background=Color.FromArgb(24,26,29), Surface=Color.FromArgb(34,37,41),
             Text=Color.FromArgb(237,240,243), Muted=Color.FromArgb(160,168,178), Accent=Color.FromArgb(137,214,190),
             Border=Color.FromArgb(59,64,71), Selection=Color.FromArgb(49,76,70);
@@ -210,11 +224,12 @@ namespace LocalHdrMenu {
         public static Label Caption(string text,int x,int y,int width,int height) {
             return new Label {Text=text,Bounds=new Rectangle(x,y,width,height),Tag="muted"};
         }
-        public static void AddSettingsHeader(Control page,string title,string description) {
+        public static Label AddSettingsHeader(Control page,string title,string description) {
             var caption=Caption(description,0,45,page.ClientSize.Width,28);
             caption.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
             page.Controls.Add(Heading(title,0,0,400));
             page.Controls.Add(caption);
+            return caption;
         }
         internal static Pen MarkPen(Color color,float scale) {
             return new Pen(color,2*scale) {StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round};
@@ -225,6 +240,9 @@ namespace LocalHdrMenu {
         internal static string CheckMark(CheckState state) {
             return state==CheckState.Checked?"\u2611":state==CheckState.Indeterminate?"\u229f":"\u2610";
         }
+        internal static int ColumnInset(int fontHeight) { return Math.Max(10,(int)Math.Round(10*fontHeight/18f)); }
+        internal const TextFormatFlags ColumnText=TextFormatFlags.NoPadding|TextFormatFlags.VerticalCenter|
+            TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine;
         public static void DrawCheck(Graphics g,RectangleF bounds,CheckState state,bool enabled,bool highlighted,bool focused) {
             var saved=g.Save(); g.SmoothingMode=SmoothingMode.AntiAlias;
             float scale=bounds.Width/18f;
@@ -242,21 +260,25 @@ namespace LocalHdrMenu {
             }
             g.Restore(saved);
         }
-        internal static void DrawListCell(ListView list,Graphics graphics,ListViewItem item,int column,Rectangle cell,int checkSlot) {
-            if(cell.Width<=0) return;
-            var bounds=cell; bounds.Inflate(-12,0);
-            if(checkSlot>0) {
-                int side=Math.Max(8,Math.Min(checkSlot-2,(int)Math.Round(16*graphics.DpiX/96f)));
-                var clip=cell.Width<checkSlot ? graphics.Save() : null;
-                if(clip!=null) graphics.SetClip(cell,CombineMode.Intersect);
-                DrawCheck(graphics,new RectangleF(cell.Left+(checkSlot-side)/2,cell.Top+(cell.Height-side)/2,side,side),
-                    item.Checked?CheckState.Checked:CheckState.Unchecked,list.Enabled,false,false);
-                if(clip!=null) graphics.Restore(clip);
-                bounds.X+=checkSlot; bounds.Width-=checkSlot;
+        internal static bool EraseListBackground(ListBox list,ref Message m) {
+            // A native focus change can erase rows even on an opaque list.
+            if(m.Msg!=0x14 || m.WParam==IntPtr.Zero || list.Items.Count==0) return false; // WM_ERASEBKGND
+            int bottom=list.GetItemRectangle(list.Items.Count-1).Bottom;
+            if(bottom<list.ClientSize.Height) using(var g=Graphics.FromHdc(m.WParam))
+            using(var brush=new SolidBrush(list.BackColor))
+                g.FillRectangle(brush,0,bottom,list.ClientSize.Width,list.ClientSize.Height-bottom);
+            m.Result=(IntPtr)1;
+            return true;
+        }
+        internal static void DrawBufferedRow(DrawItemEventArgs e,Action<DrawItemEventArgs> draw) {
+            if(e.Bounds.Width<=0 || e.Bounds.Height<=0) return;
+            using(var row=BufferedGraphicsManager.Current.Allocate(e.Graphics,e.Bounds)) {
+                // GDI text and GDI+ shapes both draw relative to the row's origin.
+                row.Graphics.ResetTransform();
+                var bounds=new Rectangle(Point.Empty,e.Bounds.Size);
+                draw(new DrawItemEventArgs(row.Graphics,e.Font,bounds,e.Index,e.State,e.ForeColor,e.BackColor));
+                row.Render();
             }
-            string text=item.SubItems[column].Text;
-            if(bounds.Width>0 && text.Length>0)
-                TextRenderer.DrawText(graphics,text,list.Font,bounds,column==0?Text:Muted,TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
         }
         public static void Apply(Control control) {
             if(SystemInformation.HighContrast) return;
@@ -289,7 +311,7 @@ namespace LocalHdrMenu {
                 };
             }
             var checks=control as CheckedListBox; if(checks!=null) { checks.BorderStyle=BorderStyle.None; checks.IntegralHeight=false; }
-            var list=control as ListView;
+            var list=control as DialogListView;
             if(list!=null) {
                 list.BorderStyle=BorderStyle.None; list.BackColor=Surface; list.OwnerDraw=true;
                 // An image slot gives native rows comfortable, DPI-scaled vertical spacing.
@@ -300,16 +322,7 @@ namespace LocalHdrMenu {
                     var games=list as GameListsForm.GameListView;
                     if(games!=null) { games.DrawHeader(e); return; }
                     using(var brush=new SolidBrush(Surface)) e.Graphics.FillRectangle(brush,e.Bounds);
-                    var bounds=e.Bounds; bounds.Inflate(-12,0);
-                    TextRenderer.DrawText(e.Graphics,e.Header.Text,list.Font,bounds,Muted,TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
-                };
-                list.DrawItem+=delegate(object sender,DrawListViewItemEventArgs e) { if(list.View!=View.Details) e.DrawDefault=true; };
-                list.DrawSubItem+=delegate(object sender,DrawListViewSubItemEventArgs e) {
-                    bool selected=e.Item.Selected;
-                    using(var brush=new SolidBrush(selected?Selection:Surface)) e.Graphics.FillRectangle(brush,e.Bounds);
-                    int slot=e.ColumnIndex==0 && list.CheckBoxes ? list.GetItemRect(e.ItemIndex,ItemBoundsPortion.Label).Left-e.Bounds.Left : 0;
-                    DrawListCell(list,e.Graphics,e.Item,e.ColumnIndex,e.Bounds,slot);
-                    if(selected && list.Focused && e.ColumnIndex==0) ControlPaint.DrawFocusRectangle(e.Graphics,e.Bounds,Text,Selection);
+                    list.DrawColumnText(e.Graphics,e.Header.Text,e.Bounds,Muted);
                 };
             }
             var grid=control as DataGridView;
@@ -319,10 +332,13 @@ namespace LocalHdrMenu {
                 grid.ColumnHeadersHeight=38; grid.ColumnHeadersHeightSizeMode=DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
                 grid.RowTemplate.Height=38; grid.DefaultCellStyle.BackColor=Surface; grid.DefaultCellStyle.ForeColor=Text;
                 grid.DefaultCellStyle.SelectionBackColor=Selection; grid.DefaultCellStyle.SelectionForeColor=Text;
-                grid.DefaultCellStyle.Padding=new Padding(8,4,8,4);
                 grid.ColumnHeadersDefaultCellStyle.BackColor=Surface; grid.ColumnHeadersDefaultCellStyle.ForeColor=Muted;
                 grid.ColumnHeadersDefaultCellStyle.SelectionBackColor=Surface;
                 Action sizeRows=delegate {
+                    // The grid adds glyph overhang and two more pixels to header labels.
+                    int pad=ColumnInset(grid.Font.Height)-(int)Math.Ceiling(grid.Font.Height/6.0)-1;
+                    grid.DefaultCellStyle.Padding=new Padding(pad,4,pad,4);
+                    grid.ColumnHeadersDefaultCellStyle.Padding=new Padding(pad-2,0,pad-2,0);
                     int height=(int)Math.Round(38*grid.Font.Size/10f);
                     grid.RowTemplate.Height=height; grid.ColumnHeadersHeight=height;
                     foreach(DataGridViewRow row in grid.Rows) row.Height=height;
@@ -334,62 +350,156 @@ namespace LocalHdrMenu {
             if(paddedInput!=null) paddedInput.ApplyTheme();
         }
     }
-    internal class SaveStatusLabel : Label {
+    internal sealed class SaveOverlay : Control {
+        const int Delay=350, FadeIn=160, Hold=1400, FadeOut=200;
         readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
-        const int MinimumSavingMilliseconds=600;
-        bool saving;
-        string idleText="", confirmation;
+        readonly System.Diagnostics.Stopwatch elapsed=new System.Diagnostics.Stopwatch();
+        Guid current;
+        bool pending;
+        long fadeOutAt;
+        byte opacity;
+        static bool Animate { get { return !SystemInformation.HighContrast && SystemInformation.IsMenuFadeEnabled; } }
+        [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr hwnd,int key,byte opacity,int flags);
+        protected override CreateParams CreateParams {
+            get {
+                var cp=base.CreateParams;
+                // A layered, transparent child lets Windows hit-test the controls beneath it.
+                cp.ExStyle|=0x80020; // WS_EX_LAYERED | WS_EX_TRANSPARENT
+                return cp;
+            }
+        }
+        internal SaveOverlay() {
+            Name="SaveStatus"; AccessibleRole=AccessibleRole.StaticText;
+            SetStyle(ControlStyles.Selectable,false);
+            DoubleBuffered=true; TabStop=false; Visible=false;
+            Size=new Size(148,134);
+            timer.Tick+=delegate { if(pending && Text.Length==0) Display("Saving\u2026"); else UpdateOpacity(); };
+        }
+        void UpdateOpacity() {
+            long now=elapsed.ElapsedMilliseconds;
+            double amount=1;
+            int interval=16;
+            if(Animate && now<FadeIn) amount=(double)now/FadeIn;
+            else if(pending) timer.Stop();
+            else if(now<fadeOutAt) interval=(int)(fadeOutAt-now);
+            else if(Animate && now<fadeOutAt+FadeOut) amount=1-(double)(now-fadeOutAt)/FadeOut;
+            else { ClearFeedback(); return; }
+            opacity=(byte)Math.Round(255*amount*amount*(3-2*amount));
+            if(IsHandleCreated) SetLayeredWindowAttributes(Handle,0,opacity,2);
+            timer.Interval=interval;
+        }
+        internal void BeginEdit(Guid edit,bool immediate) {
+            ClearFeedback();
+            current=edit;
+            pending=immediate;
+            if(pending) { timer.Interval=Delay; timer.Start(); }
+        }
+        internal void Confirm(Guid edit,string message="Saved") {
+            if(edit!=current || edit==Guid.Empty) return;
+            timer.Stop();
+            pending=false;
+            Display(message);
+        }
+        internal void EndDispatch(Guid edit) {
+            // A deferred confirmation may still arrive for this edit.
+            if(edit==current && pending) Dismiss();
+        }
+        internal void ClearFeedback() {
+            current=Guid.Empty;
+            Dismiss();
+        }
+        void Dismiss() {
+            timer.Stop(); pending=false; Hide(); Text=AccessibleName="";
+        }
+        protected override void OnHandleCreated(EventArgs e) {
+            base.OnHandleCreated(e);
+            SetLayeredWindowAttributes(Handle,0,opacity,2);
+        }
+        void Display(string message) {
+            // A slow save changes its icon in place, even midway through the fade-in.
+            if(Text.Length==0) elapsed.Restart();
+            fadeOutAt=Math.Max(Animate?FadeIn:0,elapsed.ElapsedMilliseconds)+Hold;
+            Text=AccessibleName=message;
+            CenterOnWindow();
+            BringToFront();
+            timer.Start();
+            UpdateOpacity();
+            Show();
+            if(IsHandleCreated) {
+                Invalidate();
+                AccessibilityNotifyClients(AccessibleEvents.SystemAlert,-1);
+            }
+        }
+        internal void CenterOnWindow() {
+            Location=new Point((Parent.ClientSize.Width-Width)/2,(Parent.ClientSize.Height-Height)/2);
+        }
+        protected override void OnResize(EventArgs e) {
+            base.OnResize(e);
+            if(Width>0 && Height>0)
+                using(var outline=DialogTheme.Round(ClientRectangle,Width*.117f))
+                    Region=new Region(outline);
+        }
+        protected override void OnPaint(PaintEventArgs e) {
+            var g=e.Graphics;
+            bool contrast=SystemInformation.HighContrast;
+            Color text=contrast?SystemColors.WindowText:DialogTheme.Text;
+            Color mark=contrast?text:pending?DialogTheme.Muted:Color.FromArgb(130,235,202);
+            float scale=Width/148f;
+            g.Clear(contrast?SystemColors.Window:DialogTheme.Surface);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var outline=DialogTheme.Round(new RectangleF(.7f,.7f,Width-1.4f,Height-1.4f),17*scale))
+            using(var border=new Pen(contrast?text:Color.FromArgb(92,97,104),Math.Max(1,scale)))
+                g.DrawPath(border,outline);
+            var state=g.Save();
+            g.ScaleTransform(scale,scale);
+            using(var pen=new Pen(mark,pending?3.2f:5f) {StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round}) {
+                if(pending) {
+                    g.DrawEllipse(pen,56,28,36,36);
+                    g.DrawLines(pen,new[]{new Point(74,36),new Point(74,46),new Point(81,50)});
+                } else g.DrawLines(pen,new[]{new Point(55,47),new Point(67,59),new Point(93,33)});
+            }
+            g.Restore(state);
+            using(var font=new Font("Segoe UI Semibold",24*scale,FontStyle.Regular,GraphicsUnit.Pixel))
+                TextRenderer.DrawText(g,Text,font,new Rectangle(0,(int)(74*scale),Width,(int)(34*scale)),text,
+                    TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
+        }
+        protected override void Dispose(bool disposing) {
+            if(disposing) timer.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+    internal sealed class SaveStatusLabel : Label {
+        readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
+        string idleText="";
 
         internal SaveStatusLabel() {
             TextAlign=ContentAlignment.MiddleLeft;
             UseCompatibleTextRendering=false;
-            timer.Tick+=delegate {
-                timer.Stop();
-                if(!saving) ClearFeedback();
-                else if(confirmation!=null) ShowConfirmation(confirmation);
-            };
+            timer.Tick+=delegate { ClearFeedback(); };
         }
         internal void SetIdleText(string message) {
             idleText=message;
-            if(!saving && !timer.Enabled) Text=message;
+            if(!timer.Enabled) Text=message;
         }
-        internal void BeginSaving() {
-            confirmation=null;
-            if(saving) return;
-            saving=true;
-            Text=DialogTheme.SavingText;
-            timer.Interval=MinimumSavingMilliseconds;
-            timer.Start();
-        }
-        internal void Confirm(string message) {
-            BeginSaving();
-            confirmation=message;
-            if(!timer.Enabled) ShowConfirmation(message);
-        }
-        internal void ShowConfirmation(string message) {
+        internal void ShowConfirmation(string message,int milliseconds=2000) {
             timer.Stop();
-            saving=false;
             Text=message;
-            timer.Interval=DialogTheme.SavedMilliseconds;
+            timer.Interval=milliseconds;
             timer.Start();
-        }
-        internal void ClearUnconfirmed() {
-            if(saving && confirmation==null) ClearFeedback();
         }
         internal void ClearFeedback() {
             timer.Stop();
-            saving=false; confirmation=null;
             Text=idleText;
         }
         protected override void OnPaint(PaintEventArgs e) {
-            if(!saving && !Text.StartsWith("\u2713 ",StringComparison.Ordinal)) { base.OnPaint(e); return; }
+            if(!Text.StartsWith("\u2713 ",StringComparison.Ordinal)) { base.OnPaint(e); return; }
             int side=(int)Math.Round(Font.SizeInPoints*e.Graphics.DpiX/72f);
             var color=Enabled?ForeColor:SystemColors.GrayText;
-            UiIcons.Draw(e.Graphics,saving?ButtonIcon.Download:ButtonIcon.Confirm,0,(Height-side)/2,side,
+            UiIcons.Draw(e.Graphics,ButtonIcon.Confirm,0,(Height-side)/2,side,
                 SystemInformation.HighContrast || !Enabled?color:Color.Empty,BackColor);
             int left=side+2;
             var caption=new Rectangle(left,0,Math.Max(0,Width-left),Height);
-            TextRenderer.DrawText(e.Graphics,saving?DialogTheme.SavingCaption:Text.Substring(2),Font,caption,color,
+            TextRenderer.DrawText(e.Graphics,Text.Substring(2),Font,caption,color,
                 TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
         }
         protected override void Dispose(bool disposing) {
@@ -399,7 +509,147 @@ namespace LocalHdrMenu {
     }
     public class DialogListView : ListView {
         [DllImport("user32.dll")] static extern bool ShowScrollBar(IntPtr window,int bar,bool show);
-        public DialogListView() { DoubleBuffered=true; }
+        [DllImport("user32.dll")] protected static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wparam,IntPtr lparam);
+        Button add;
+        ToolStripMenuItem edit,delete;
+        readonly ToolTip tips=new ToolTip();
+        ListViewItem pressedItem;
+        ButtonIcon pressedIcon;
+        Rectangle hot;
+        public DialogListView() { DoubleBuffered=true; Disposed+=delegate { tips.Dispose(); }; }
+        internal int Inset { get { return DialogTheme.ColumnInset(FontHeight); } }
+        internal int CheckSize { get { return (int)Math.Round(16*FontHeight/18f); } }
+        internal void DrawColumnCheck(Graphics graphics,Rectangle cell,CheckState value,bool enabled) {
+            int side=Math.Min(CheckSize,cell.Height-4);
+            // The divider is drawn two pixels before the native column boundary.
+            var box=new Rectangle(cell.Left+(cell.Width-2-side)/2,cell.Top+(cell.Height-side)/2,side,side);
+            if(SystemInformation.HighContrast) {
+                var state=value==CheckState.Unchecked?ButtonState.Normal:ButtonState.Checked;
+                if(!enabled) state|=ButtonState.Inactive;
+                if(value==CheckState.Indeterminate) ControlPaint.DrawMixedCheckBox(graphics,box,state);
+                else ControlPaint.DrawCheckBox(graphics,box,state);
+            } else DialogTheme.DrawCheck(graphics,box,value,enabled,false,false);
+        }
+        internal void DrawColumnText(Graphics graphics,string text,Rectangle cell,Color color) {
+            cell.Inflate(-Inset,0);
+            if(cell.Width>0 && !String.IsNullOrEmpty(text)) TextRenderer.DrawText(graphics,text,Font,cell,color,DialogTheme.ColumnText);
+        }
+        internal int ActionWidth { get { return Math.Max(28,(int)Math.Round(FontHeight*1.7)); } }
+        internal bool HasActions { get { return add!=null; } }
+        internal bool CanAdd { get; private set; }
+        internal int ActionCount { get { return (HasActions?2:0)+(VirtualMode?1:0); } }
+        // Game lists center their buttons in the last column. Profile lists share the Name column.
+        internal int ActionLeft {
+            get {
+                if(!VirtualMode) return ClientSize.Width-2*ActionWidth;
+                int width=Columns[Columns.Count-1].Width;
+                return ClientSize.Width-width+(width-ActionCount*ActionWidth)/2;
+            }
+        }
+        internal void SetListActions(Button addButton,ToolStripMenuItem editItem,ToolStripMenuItem deleteItem,bool canAdd=true) {
+            add=addButton; edit=editItem; delete=deleteItem;
+            CanAdd=canAdd;
+            add.EnabledChanged+=delegate { Invalidate(); };
+            if(CanAdd) AccessibleDescription+=" Insert to add.";
+            AccessibleDescription=(AccessibleDescription+" F2 to edit, Delete to remove.").TrimStart();
+            if(SystemInformation.HighContrast) {
+                OwnerDraw=true;
+                if(!VirtualMode) DrawColumnHeader+=delegate(object sender,DrawListViewColumnHeaderEventArgs e) { e.DrawDefault=true; };
+            }
+            FitColumns();
+        }
+        void DrawIcon(Graphics g,ButtonIcon icon,Rectangle bounds,bool enabled,bool selected) {
+            bool contrast=SystemInformation.HighContrast;
+            Color ink=contrast ? (!enabled?SystemColors.GrayText:selected?SystemColors.HighlightText:SystemColors.ControlText)
+                : enabled?Color.Empty:DialogTheme.Muted;
+            if(enabled && bounds==hot && bounds.Width>4 && bounds.Height>4) {
+                using(var brush=new SolidBrush(contrast?SystemColors.Highlight:Color.FromArgb(pressedItem==null?30:55,Color.White)))
+                using(var path=DialogTheme.Round(Rectangle.Inflate(bounds,-2,-2),5)) g.FillPath(brush,path);
+                if(contrast) ink=SystemColors.HighlightText;
+            }
+            int side=Math.Min(bounds.Height-4,(int)Math.Round(FontHeight*.84));
+            UiIcons.Draw(g,icon,bounds.Left+(bounds.Width-side)/2,bounds.Top+(bounds.Height-side)/2,side,ink,
+                contrast?SystemColors.Window:DialogTheme.Surface);
+        }
+        protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e) {
+            // In high contrast let Windows paint native text cells between the icons.
+            if(VirtualMode && e.ColumnIndex!=0 && e.ColumnIndex!=Columns.Count-1) { e.DrawDefault=true; return; }
+            bool selected=e.Item.Selected,contrast=SystemInformation.HighContrast;
+            Color background=contrast?(selected?SystemColors.Highlight:SystemColors.Window):(selected?DialogTheme.Selection:DialogTheme.Surface);
+            Color foreground=contrast?(selected?SystemColors.HighlightText:SystemColors.WindowText):DialogTheme.Text;
+            using(var brush=new SolidBrush(background)) e.Graphics.FillRectangle(brush,e.Bounds);
+            if(VirtualMode && e.ColumnIndex==0) {
+                DrawColumnCheck(e.Graphics,e.Bounds,e.Item.Checked?CheckState.Checked:CheckState.Unchecked,Enabled);
+                return;
+            }
+            if(!VirtualMode) {
+                var text=e.Bounds;
+                text.Width=ActionLeft-text.Left;
+                DrawColumnText(e.Graphics,e.Item.Text,text,foreground);
+            }
+            DrawActions(e.Graphics,e.Bounds,e.ItemIndex,selected);
+            if(selected && Focused) ControlPaint.DrawFocusRectangle(e.Graphics,e.Bounds,foreground,background);
+        }
+        internal virtual bool CanDelete(int index) { return true; }
+        internal void DrawActions(Graphics g,Rectangle row,int index,bool selected) {
+            int width=ActionWidth;
+            var cell=new Rectangle(ActionLeft,row.Y,width,row.Height);
+            if(HasActions) {
+                DrawIcon(g,ButtonIcon.Edit,cell,ActionEnabled(ButtonIcon.Edit,index),selected);
+                cell.X+=width;
+                DrawIcon(g,ButtonIcon.Delete,cell,ActionEnabled(ButtonIcon.Delete,index),selected);
+                cell.X+=width;
+            }
+            if(VirtualMode) DrawIcon(g,ButtonIcon.More,cell,Enabled,selected);
+        }
+        ButtonIcon ActionAt(Point point,out ListViewItem item,out Rectangle cell) {
+            item=null; cell=Rectangle.Empty;
+            if(!ClientRectangle.Contains(point)) return ButtonIcon.None;
+            int left=ActionLeft,width=ActionWidth;
+            if(point.X<left || point.X>=left+ActionCount*width) return ButtonIcon.None;
+            item=HitTest(point).Item;
+            if(item==null) return ButtonIcon.None;
+            int slot=(point.X-left)/width;
+            var row=item.Bounds;
+            cell=new Rectangle(left+slot*width,row.Top,width,row.Height);
+            return !HasActions || slot==2?ButtonIcon.More:slot==0?ButtonIcon.Edit:ButtonIcon.Delete;
+        }
+        bool ActionEnabled(ButtonIcon icon,int index) {
+            return Enabled && (icon==ButtonIcon.More || (add.Enabled && (icon!=ButtonIcon.Delete || CanDelete(index))));
+        }
+        void SetHot(Rectangle cell,string text) {
+            if(hot==cell) return;
+            if(!hot.IsEmpty) Invalidate(hot);
+            hot=cell;
+            if(!hot.IsEmpty) Invalidate(hot);
+            Cursor=hot.IsEmpty?Cursors.Default:Cursors.Hand;
+            tips.SetToolTip(this,text);
+        }
+        protected override void OnMouseMove(MouseEventArgs e) {
+            base.OnMouseMove(e);
+            ListViewItem item; Rectangle cell;
+            var icon=ActionAt(e.Location,out item,out cell);
+            if(icon==ButtonIcon.None || !ActionEnabled(icon,item.Index)) SetHot(Rectangle.Empty,null);
+            else SetHot(cell,icon==ButtonIcon.More?"More actions":icon==ButtonIcon.Edit?"Edit (F2)":"Delete (Del)");
+        }
+        protected override void OnMouseLeave(EventArgs e) { SetHot(Rectangle.Empty,null); base.OnMouseLeave(e); }
+        protected override void OnMouseCaptureChanged(EventArgs e) {
+            pressedItem=null;
+            if(!hot.IsEmpty) Invalidate(hot);
+            base.OnMouseCaptureChanged(e);
+        }
+        protected override void OnKeyDown(KeyEventArgs e) {
+            if(CanAdd && e.KeyData==Keys.Insert) { e.SuppressKeyPress=true; add.PerformClick(); }
+            else if(add!=null && SelectedIndices.Count==1 && (e.KeyData==Keys.F2 || e.KeyData==Keys.Delete)) {
+                e.SuppressKeyPress=true;
+                InvokeAction(e.KeyData==Keys.F2?ButtonIcon.Edit:ButtonIcon.Delete);
+            } else base.OnKeyDown(e);
+        }
+        internal virtual void InvokeAction(ButtonIcon icon) {
+            if(!add.Enabled || SelectedIndices.Count!=1) return;
+            var command=icon==ButtonIcon.Edit?edit:delete;
+            if(command.Enabled && (icon!=ButtonIcon.Delete || CanDelete(SelectedIndices[0]))) command.PerformClick();
+        }
         protected int SortColumn=-1;
         protected bool Descending;
         protected override void OnColumnClick(ColumnClickEventArgs e) {
@@ -418,7 +668,13 @@ namespace LocalHdrMenu {
         }
         protected virtual bool CanSortColumn(int column) { return column==0; }
         protected string SortArrow { get { return Descending?" \u25bc":" \u25b2"; } }
-        protected virtual void ApplyColumnSort() { Sorting=Descending?SortOrder.Descending:SortOrder.Ascending; }
+        protected virtual void ApplyColumnSort() {
+            // Changing ListView.Sorting recreates the native window and flashes the empty tab.
+            ListViewItemSorter=System.Collections.Generic.Comparer<ListViewItem>.Create((a,b)=>{
+                int order=StringComparer.CurrentCultureIgnoreCase.Compare(a.Text,b.Text);
+                return Descending ? -order : order;
+            });
+        }
         internal virtual void FitColumns() {
             if(Columns.Count==1 && Columns[0].Width!=ClientSize.Width) Columns[0].Width=ClientSize.Width;
             // Windows can retain a scrollbar from an intermediate width during resize.
@@ -427,6 +683,26 @@ namespace LocalHdrMenu {
         protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); FitColumns(); }
         protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); FitColumns(); }
         protected override void WndProc(ref Message m) {
+            if(m.Msg==0x201 || m.Msg==0x203 || (m.Msg==0x202 && pressedItem!=null)) {
+                int xy=unchecked((int)m.LParam.ToInt64());
+                ListViewItem item; Rectangle cell;
+                var icon=ActionAt(new Point((short)xy,(short)(xy>>16)),out item,out cell);
+                if(m.Msg==0x202) {
+                    // A refresh or a drag between press and release must never target a different row.
+                    bool invoke=icon==pressedIcon && item==pressedItem && item.Selected;
+                    Capture=false;
+                    if(invoke) InvokeAction(icon);
+                    return;
+                }
+                if(icon!=ButtonIcon.None) {
+                    if(m.Msg==0x203 || !ActionEnabled(icon,item.Index)) return;
+                    Focus();
+                    item.Selected=item.Focused=true;
+                    pressedItem=item; pressedIcon=icon; Capture=true;
+                    Invalidate(cell);
+                    return;
+                }
+            }
             if(m.Msg==0x003d /* WM_GETOBJECT */) {
                 // SysListView32 already exposes native MSAA/UI Automation. The
                 // Framework AccessibleObject bridge can block in COM marshaling
@@ -435,64 +711,6 @@ namespace LocalHdrMenu {
                 DefWndProc(ref m); return;
             }
             base.WndProc(ref m);
-        }
-    }
-    internal sealed class GitHubLink : DialogButton {
-        readonly ToolTip tip=new ToolTip();
-        public GitHubLink() {
-            Name="GitHubLink"; AccessibleName="Open repository on GitHub"; AccessibleRole=AccessibleRole.Link;
-            Size=new Size(36,36); Cursor=Cursors.Hand;
-            tip.SetToolTip(this,AccessibleName);
-        }
-        protected override void OnClick(EventArgs e) {
-            base.OnClick(e);
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/notuxius/hdr-control") { UseShellExecute=true });
-        }
-        protected override void OnPaint(PaintEventArgs e) {
-            base.OnPaint(e);
-            // GitHub's Primer Octicons mark-github-16, in its original 16-unit coordinate space.
-            using(var mark=new GraphicsPath())
-            using(var ink=new SolidBrush(ForeColor)) {
-                mark.AddBezier(6.766f,11.328f, 4.703f,11.078f, 3.25f,9.594f, 3.25f,7.672f);
-                mark.AddBezier(3.25f,7.672f, 3.25f,6.891f, 3.531f,6.047f, 4f,5.484f);
-                mark.AddBezier(4f,5.484f, 3.797f,4.969f, 3.828f,3.875f, 4.063f,3.422f);
-                mark.AddBezier(4.063f,3.422f, 4.688f,3.344f, 5.531f,3.672f, 6.031f,4.125f);
-                mark.AddBezier(6.031f,4.125f, 6.625f,3.938f, 7.25f,3.844f, 8.016f,3.844f);
-                mark.AddBezier(8.016f,3.844f, 8.781f,3.844f, 9.406f,3.938f, 9.969f,4.109f);
-                mark.AddBezier(9.969f,4.109f, 10.453f,3.672f, 11.313f,3.344f, 11.938f,3.422f);
-                mark.AddBezier(11.938f,3.422f, 12.156f,3.844f, 12.188f,4.937f, 11.984f,5.469f);
-                mark.AddBezier(11.984f,5.469f, 12.484f,6.062f, 12.75f,6.859f, 12.75f,7.672f);
-                mark.AddBezier(12.75f,7.672f, 12.75f,9.594f, 11.297f,11.047f, 9.203f,11.312f);
-                mark.AddBezier(9.203f,11.312f, 9.734f,11.656f, 10.093f,12.406f, 10.093f,13.266f);
-                mark.AddLine(10.093f,13.266f, 10.093f,14.891f);
-                mark.AddBezier(10.093f,14.891f, 10.093f,15.359f, 10.484f,15.625f, 10.953f,15.438f);
-                mark.AddBezier(10.953f,15.438f, 13.781f,14.359f, 16f,11.53f, 16f,8.03f);
-                mark.AddBezier(16f,8.03f, 16f,3.61f, 12.406f,0f, 7.984f,0f);
-                mark.AddBezier(7.984f,0f, 3.563f,0f, 0f,3.61f, 0f,8.031f);
-                mark.AddBezier(0f,8.031f, -0.012f,11.34f, 2.054f,14.31f, 5.172f,15.453f);
-                mark.AddBezier(5.172f,15.453f, 5.594f,15.609f, 6f,15.328f, 6f,14.906f);
-                mark.AddLine(6f,14.906f, 6f,13.656f);
-                mark.AddBezier(6f,13.656f, 5.781f,13.75f, 5.5f,13.812f, 5.25f,13.812f);
-                mark.AddBezier(5.25f,13.812f, 4.219f,13.812f, 3.61f,13.25f, 3.172f,12.203f);
-                mark.AddBezier(3.172f,12.203f, 3f,11.781f, 2.812f,11.531f, 2.453f,11.484f);
-                mark.AddBezier(2.453f,11.484f, 2.266f,11.469f, 2.203f,11.391f, 2.203f,11.297f);
-                mark.AddBezier(2.203f,11.297f, 2.203f,11.109f, 2.516f,10.969f, 2.828f,10.969f);
-                mark.AddBezier(2.828f,10.969f, 3.281f,10.969f, 3.672f,11.25f, 4.078f,11.829f);
-                mark.AddBezier(4.078f,11.829f, 4.391f,12.281f, 4.718f,12.484f, 5.109f,12.484f);
-                mark.AddBezier(5.109f,12.484f, 5.5f,12.484f, 5.75f,12.344f, 6.109f,11.984f);
-                mark.AddBezier(6.109f,11.984f, 6.375f,11.719f, 6.579f,11.484f, 6.766f,11.328f);
-                mark.CloseFigure();
-                var state=e.Graphics.Save();
-                float size=Math.Min(Width,Height)*2f/3f;
-                e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-                e.Graphics.TranslateTransform((Width-size)/2,(Height-size)/2);
-                e.Graphics.ScaleTransform(size/16,size/16);
-                e.Graphics.FillPath(ink,mark); e.Graphics.Restore(state);
-            }
-        }
-        protected override void Dispose(bool disposing) {
-            if(disposing) tip.Dispose();
-            base.Dispose(disposing);
         }
     }
     public sealed class DialogMessageForm : DialogForm {
@@ -516,11 +734,10 @@ namespace LocalHdrMenu {
             FormBorderStyle=FormBorderStyle.FixedDialog;
             int textHeight=TextRenderer.MeasureText(message,Font,new Size(512,0),TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix).Height;
             bool about=!String.IsNullOrEmpty(version);
-            int statusHeight=about?28:0;
-            ClientSize=new Size(560,Math.Max(220,Math.Min(600,textHeight+160+(about?100:0)+statusHeight)));
+            ClientSize=new Size(560,Math.Max(220,Math.Min(600,textHeight+160+(about?72:0))));
             int contentLeft=about?16:24;
             var title=DialogTheme.Heading("HDR Control",contentLeft,20,512);
-            var body=new Panel {Bounds=new Rectangle(contentLeft,76,512,ClientSize.Height-160-statusHeight),AutoScroll=true,Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right};
+            var body=new Panel {Bounds=new Rectangle(contentLeft,76,512,ClientSize.Height-160),AutoScroll=true,Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right};
             MessageText.Text=message; MessageText.UseMnemonic=false; MessageText.AutoSize=true; MessageText.MaximumSize=new Size(490,0);
             if(about) {
                 if(ApplicationIcon!=null) {
@@ -533,16 +750,28 @@ namespace LocalHdrMenu {
                     title.TextAlign=ContentAlignment.MiddleLeft;
                 }
                 var column=new FlowLayoutPanel { AutoSize=true, FlowDirection=FlowDirection.TopDown, WrapContents=false };
-                var versionLabel=new Label { Name="VersionLabel", Text="Version: "+version, AutoSize=true,
-                    Margin=new Padding(0,0,0,12) };
-                column.Controls.Add(versionLabel);
+                var versionRow=new FlowLayoutPanel { AutoSize=true, WrapContents=false, Margin=new Padding(0,0,0,12) };
+                versionRow.Controls.Add(new Label { Name="VersionLabel", Text="Version: "+version, AutoSize=true, Margin=Padding.Empty });
+                updateStatus=new SaveStatusLabel { Name="UpdateStatus", AutoSize=true, Margin=new Padding(8,0,0,0), Padding=new Padding(0,0,8,0) };
+                versionRow.Controls.Add(updateStatus);
+                column.Controls.Add(versionRow);
                 MessageText.Margin=Padding.Empty;
                 column.Controls.Add(MessageText);
-                column.Controls.Add(new GitHubLink { Margin=new Padding(0,8,0,0) });
+                var github=new LinkLabel {
+                    Name="GitHubLink", Text="View on GitHub", AccessibleRole=AccessibleRole.Link,
+                    AutoSize=true, UseCompatibleTextRendering=false, LinkBehavior=LinkBehavior.AlwaysUnderline, Margin=new Padding(0,8,0,0)
+                };
+                if(!SystemInformation.HighContrast) {
+                    github.LinkColor=DialogTheme.Accent;
+                    github.ActiveLinkColor=DialogTheme.Text;
+                }
+                github.LinkClicked+=delegate {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/notuxius/hdr-control") { UseShellExecute=true });
+                };
+                column.Controls.Add(github);
                 body.Controls.Add(column);
             } else body.Controls.Add(MessageText);
-            int buttonRow=about?1:0;
-            var footer=new TableLayoutPanel {Dock=DockStyle.Bottom,Height=72+statusHeight,Padding=new Padding(16),RowCount=buttonRow+1};
+            var footer=new TableLayoutPanel {Dock=DockStyle.Bottom,Height=72,Padding=new Padding(16),RowCount=1};
             DialogResult[] results;
             switch(buttons) {
                 case MessageBoxButtons.OK: results=new[]{DialogResult.OK}; break;
@@ -555,36 +784,39 @@ namespace LocalHdrMenu {
             footer.ColumnCount=results.Length+(about?2:1);
             if(about) {
                 footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-                footer.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                updateStatus=new SaveStatusLabel { Name="UpdateStatus", Dock=DockStyle.Fill, Size=new Size(180,statusHeight), Margin=Padding.Empty };
-                footer.Controls.Add(updateStatus,0,0);
-                footer.SetColumnSpan(updateStatus,footer.ColumnCount);
                 CheckUpdates=new DialogButton(ButtonIcon.Update) { Text="Check for updates", Size=new Size(196,36), Margin=Padding.Empty };
-                footer.Controls.Add(CheckUpdates,0,buttonRow);
-                AutoCheckUpdates=new DialogCheckBox { Text="Check daily for updates", Dock=DockStyle.Fill, Margin=new Padding(8,0,0,0) };
-                footer.Controls.Add(AutoCheckUpdates,1,buttonRow);
+                footer.Controls.Add(CheckUpdates,0,0);
+                footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                AutoCheckUpdates=new DialogCheckBox { Text="Check daily for updates", Size=new Size(188,36), Margin=new Padding(8,0,0,0) };
+                footer.Controls.Add(AutoCheckUpdates,1,0);
             }
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             for(int i=0;i<results.Length;i++) {
-                footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                if(!about || i>0) footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 var icon=ButtonIcon.None;
                 if(results[i]==DialogResult.Yes || results[i]==DialogResult.OK) icon=ButtonIcon.Confirm;
                 else if(results[i]==DialogResult.Retry) icon=ButtonIcon.Refresh;
                 else if(results[i]==DialogResult.No || results[i]==DialogResult.Cancel) icon=ButtonIcon.Close;
                 var button=new DialogButton(icon) {Text=results[i].ToString(),DialogResult=results[i],Size=new Size(104,36),Margin=new Padding(6,0,0,0),TabIndex=i};
-                footer.Controls.Add(button,i+(about?2:1),buttonRow);
+                if(about) button.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+                footer.Controls.Add(button,i+(about?2:1),0);
                 if(i==0) AcceptButton=button;
                 if(i==results.Length-1) CancelButton=button;
             }
             Controls.AddRange(new Control[]{title,body,footer}); DialogTheme.Apply(this);
             Load+=delegate {
-                if(about) ActiveControl=(Control)AcceptButton;
-                var area=Screen.FromControl(this).WorkingArea; if(Height>area.Height-32) Height=Math.Max(180,area.Height-32);
+                var area=Screen.FromControl(this).WorkingArea;
+                if(about) {
+                    Width=Math.Min(Width,area.Width);
+                    ActiveControl=(Control)AcceptButton;
+                }
+                if(Height>area.Height-32) Height=Math.Max(180,area.Height-32);
             };
         }
     }
     public sealed class DialogCheckBox : CheckBox {
         bool hovering;
+        internal static int LabelInset(Font font) { return (int)(32*(font.Size/10f)); }
         public DialogCheckBox() {
             SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);
             Cursor=Cursors.Hand;
@@ -596,14 +828,19 @@ namespace LocalHdrMenu {
             using(var brush=new SolidBrush(BackColor)) e.Graphics.FillRectangle(brush,ClientRectangle);
             float scale=Font.Size/10f,side=18*scale;
             DialogTheme.DrawCheck(e.Graphics,new RectangleF(4*scale,(Height-side)/2,side,side),CheckState,Enabled,hovering,Focused && ShowFocusCues);
-            var label=new Rectangle((int)(32*scale),0,Math.Max(0,Width-(int)(32*scale)),Height);
+            int inset=LabelInset(Font);
+            var label=new Rectangle(inset,0,Math.Max(0,Width-inset),Height);
             TextRenderer.DrawText(e.Graphics,Text,Font,label,Enabled?ForeColor:DialogTheme.Muted,
                 TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|(ShowKeyboardCues?TextFormatFlags.Default:TextFormatFlags.HidePrefix));
         }
     }
     public sealed class DialogCheckedListBox : CheckedListBox {
         int hoverIndex=-1;
-        public DialogCheckedListBox() { CheckOnClick=true; Cursor=Cursors.Hand; }
+        public DialogCheckedListBox() {
+            // Our rows paint their own backgrounds. Don't erase them before a hover repaint.
+            SetStyle(ControlStyles.Opaque,!SystemInformation.HighContrast);
+            CheckOnClick=true; Cursor=Cursors.Hand;
+        }
         public override int ItemHeight {
             get { return SystemInformation.HighContrast?base.ItemHeight:Math.Max(Font.Height+12,(int)Math.Round(34*Font.Size/10f)); }
             set { base.ItemHeight=value; }
@@ -614,34 +851,22 @@ namespace LocalHdrMenu {
         }
         protected override void OnMouseLeave(EventArgs e) { hoverIndex=-1; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+        protected override void WndProc(ref Message m) {
+            if(m.Msg==0x14 && !SystemInformation.HighContrast && DialogTheme.EraseListBackground(this,ref m)) return;
+            base.WndProc(ref m);
+        }
         protected override void OnDrawItem(DrawItemEventArgs e) {
             if(SystemInformation.HighContrast) { base.OnDrawItem(e); return; }
+            DialogTheme.DrawBufferedRow(e,DrawRow);
+        }
+        void DrawRow(DrawItemEventArgs e) {
             bool selected=(e.State&DrawItemState.Selected)!=0,focused=(e.State&DrawItemState.Focus)!=0 && Focused;
-            using(var brush=new SolidBrush(Enabled && (selected || e.Index==hoverIndex)?DialogTheme.Selection:BackColor)) e.Graphics.FillRectangle(brush,e.Bounds);
+            e.Graphics.Clear(Enabled && (selected || e.Index==hoverIndex)?DialogTheme.Selection:BackColor);
             if(e.Index<0 || e.Index>=Items.Count) return;
-            float scale=Font.Size/10f,side=18*scale;
-            DialogTheme.DrawCheck(e.Graphics,new RectangleF(e.Bounds.Left+10*scale,e.Bounds.Top+(e.Bounds.Height-side)/2,side,side),GetItemCheckState(e.Index),Enabled,e.Index==hoverIndex,focused && ShowFocusCues);
-            var label=e.Bounds; label.X+=(int)(40*scale); label.Width-=(int)(48*scale);
-            TextRenderer.DrawText(e.Graphics,GetItemText(Items[e.Index]),Font,label,Enabled?ForeColor:DialogTheme.Muted,
-                TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
-        }
-    }
-    public sealed class DialogCheckBoxCell : DataGridViewCheckBoxCell {
-        protected override Rectangle GetContentBounds(Graphics graphics,DataGridViewCellStyle cellStyle,int rowIndex) {
-            if(SystemInformation.HighContrast || DataGridView==null || rowIndex<0) return base.GetContentBounds(graphics,cellStyle,rowIndex);
-            int width=DataGridView.Columns[ColumnIndex].Width,height=DataGridView.Rows[rowIndex].Height;
-            int side=Math.Max(8,Math.Min((int)Math.Round(18*cellStyle.Font.Size/10f),Math.Min(width,height)-10));
-            return new Rectangle((width-side)/2,(height-side)/2,side,side);
-        }
-        protected override void Paint(Graphics graphics,Rectangle clipBounds,Rectangle cellBounds,int rowIndex,DataGridViewElementStates cellState,
-            object value,object formattedValue,string errorText,DataGridViewCellStyle cellStyle,DataGridViewAdvancedBorderStyle borderStyle,DataGridViewPaintParts paintParts) {
-            if(SystemInformation.HighContrast) { base.Paint(graphics,clipBounds,cellBounds,rowIndex,cellState,value,formattedValue,errorText,cellStyle,borderStyle,paintParts); return; }
-            base.Paint(graphics,clipBounds,cellBounds,rowIndex,cellState,value,formattedValue,errorText,cellStyle,borderStyle,paintParts & ~DataGridViewPaintParts.ContentForeground);
-            if((paintParts&DataGridViewPaintParts.ContentForeground)==0) return;
-            CheckState state=formattedValue is CheckState?(CheckState)formattedValue:formattedValue is bool && (bool)formattedValue?CheckState.Checked:CheckState.Unchecked;
-            var bounds=GetContentBounds(graphics,cellStyle,rowIndex); bounds.Offset(cellBounds.Location);
-            var saved=graphics.Save(); graphics.SetClip(Rectangle.Intersect(clipBounds,cellBounds));
-            DialogTheme.DrawCheck(graphics,bounds,state,DataGridView.Enabled && !ReadOnly,false,false); graphics.Restore(saved);
+            int inset=DialogTheme.ColumnInset(FontHeight),side=FontHeight;
+            DialogTheme.DrawCheck(e.Graphics,new RectangleF(inset,(e.Bounds.Height-side)/2,side,side),GetItemCheckState(e.Index),Enabled,e.Index==hoverIndex,focused && ShowFocusCues);
+            var label=Rectangle.FromLTRB(2*inset+side,0,e.Bounds.Right-inset,e.Bounds.Bottom);
+            TextRenderer.DrawText(e.Graphics,GetItemText(Items[e.Index]),Font,label,Enabled?ForeColor:DialogTheme.Muted,DialogTheme.ColumnText);
         }
     }
     public sealed class DialogSlider : TrackBar {
@@ -649,9 +874,26 @@ namespace LocalHdrMenu {
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wparam,ref NativeRect rect);
         [DllImport("user32.dll",EntryPoint="SendMessageW")] static extern IntPtr SendValue(IntPtr window,int message,IntPtr wparam,IntPtr lparam);
         bool hovering;
+        internal bool Preview;
         public DialogSlider() {
             AutoSize=false; TickStyle=TickStyle.None; Cursor=Cursors.Hand;
             UpdatePaintStyle();
+        }
+        internal static void AddBrightnessRow(Control parent,TrackBar slider,Rectangle bounds,string name,Action<int> step=null) {
+            const int side=32;
+            slider.Maximum=100; slider.LargeChange=10; slider.AccessibleName=name;
+            slider.SetBounds(bounds.Left+side,bounds.Top,bounds.Width-2*side,bounds.Height);
+            if(step==null) step=delta=>slider.Value=Math.Max(0,Math.Min(100,slider.Value+delta));
+            var minus=new DialogButton {Text="\u2212",StepGlyph=-1,AccessibleName="Decrease "+name};
+            var plus=new DialogButton {Text="+",StepGlyph=1,AccessibleName="Increase "+name,Anchor=AnchorStyles.Top|AnchorStyles.Right};
+            minus.SetBounds(bounds.Left,bounds.Top,side,bounds.Height);
+            plus.SetBounds(bounds.Right-side,bounds.Top,side,bounds.Height);
+            minus.Click+=delegate { step(-1); };
+            plus.Click+=delegate { step(1); };
+            slider.EnabledChanged+=delegate { minus.Enabled=plus.Enabled=slider.Enabled; };
+            parent.Controls.AddRange(new Control[]{minus,slider,plus});
+            // Switching modes can temporarily collapse the card to zero width.
+            plus.LocationChanged+=delegate { slider.Width=Math.Max(0,plus.Left-slider.Left); };
         }
         void UpdatePaintStyle() {
             // Present the background, track and thumb together. High contrast uses the native trackbar.
@@ -679,12 +921,12 @@ namespace LocalHdrMenu {
             using(var track=new Pen(DialogTheme.Border,5*scale)) {
                 track.StartCap=track.EndCap=LineCap.Round; g.DrawLine(track,channel.Left,y,channel.Right,y);
             }
-            if(x>channel.Left) using(var fill=new Pen(Enabled?DialogTheme.Accent:DialogTheme.Muted,5*scale)) {
+            if(!Preview && x>channel.Left) using(var fill=new Pen(Enabled?DialogTheme.Accent:DialogTheme.Muted,5*scale)) {
                 fill.StartCap=fill.EndCap=LineCap.Round; g.DrawLine(fill,channel.Left,y,x,y);
             }
             float diameter=Math.Min(thumb.Right-thumb.Left,thumb.Bottom-thumb.Top),radius=diameter/2f;
             if(Enabled && (hovering || Focused)) using(var brush=new SolidBrush(DialogTheme.Selection)) g.FillEllipse(brush,x-radius-4*scale,y-radius-4*scale,diameter+8*scale,diameter+8*scale);
-            using(var brush=new SolidBrush(Enabled?DialogTheme.Accent:DialogTheme.Muted)) g.FillEllipse(brush,x-radius,y-radius,diameter,diameter);
+            using(var brush=new SolidBrush(Enabled && !Preview?DialogTheme.Accent:DialogTheme.Muted)) g.FillEllipse(brush,x-radius,y-radius,diameter,diameter);
             using(var brush=new SolidBrush(BackColor)) g.FillEllipse(brush,x-3*scale,y-3*scale,6*scale,6*scale);
             if(Focused && ShowFocusCues) using(var pen=new Pen(DialogTheme.Accent,Math.Max(1,scale))) g.DrawEllipse(pen,x-radius-4*scale,y-radius-4*scale,diameter+8*scale,diameter+8*scale);
         }
@@ -787,10 +1029,12 @@ namespace LocalHdrMenu {
                 }
             }
             void PaintFrame(IntPtr dc) {
-                NativeRect rect;
-                if(dc==IntPtr.Zero || !GetWindowRect(Handle,out rect)) return;
-                using(var g=Graphics.FromHdc(dc))
-                using(var path=owner.Outline(new Size(rect.Right-rect.Left,rect.Bottom-rect.Top),edge))
+                if(dc!=IntPtr.Zero) using(var g=Graphics.FromHdc(dc)) PaintFrame(g,Point.Empty);
+            }
+            internal void PaintFrame(Graphics g,Point origin) {
+                if(roundedSize.IsEmpty) return;
+                g.TranslateTransform(-origin.X,-origin.Y);
+                using(var path=owner.Outline(roundedSize,edge))
                 using(var pen=new Pen(edge==JoinedEdge.None?DialogTheme.Border:DialogTheme.Accent)) {
                     g.SmoothingMode=SmoothingMode.AntiAlias; g.DrawPath(pen,path);
                 }
@@ -799,7 +1043,9 @@ namespace LocalHdrMenu {
                 if(SystemInformation.HighContrast) { base.WndProc(ref m); return; }
                 if(m.Msg==0x46) JoinField(m.LParam); // WM_WINDOWPOSCHANGING
                 if(m.Msg==0x14 && m.WParam!=IntPtr.Zero) { // WM_ERASEBKGND
-                    using(var g=Graphics.FromHdc(m.WParam)) g.Clear(DialogTheme.Surface);
+                    // Visible popup rows cover the client area. Keep them until their buffers are ready.
+                    if(!IsWindowVisible(Handle) || owner.Items.Count==0)
+                        using(var g=Graphics.FromHdc(m.WParam)) g.Clear(DialogTheme.Surface);
                     m.Result=(IntPtr)1; return;
                 }
                 base.WndProc(ref m);
@@ -842,6 +1088,15 @@ namespace LocalHdrMenu {
             UpdateMetrics();
         }
         int Px(float value) { return (int)Math.Round(value*Font.Size/10f); }
+        int FieldPadding { get { return Px(48); } }
+        int RowPadding { get { return Px(40); } }
+        internal void FitItems() {
+            int widest=0;
+            foreach(object item in Items)
+                widest=Math.Max(widest,TextRenderer.MeasureText(GetItemText(item),Font,Size.Empty,TextFormatFlags.SingleLine|TextFormatFlags.NoPrefix).Width);
+            int scroll=Items.Count>MaxDropDownItems ? SystemInformation.VerticalScrollBarWidth : 0;
+            Width=widest+Math.Max(FieldPadding,RowPadding+scroll)+Px(8);
+        }
         GraphicsPath Outline(Size size,JoinedEdge joined,int padding=0) {
             // GDI+ centers a one-pixel stroke on integer coordinates.
             var bounds=new RectangleF(0,0,size.Width-1,size.Height-1);
@@ -863,9 +1118,9 @@ namespace LocalHdrMenu {
             var info=new ComboInfo {Size=Marshal.SizeOf(typeof(ComboInfo))};
             if(popup!=null && GetComboBoxInfo(Handle,ref info) && info.List!=IntPtr.Zero) popup.Attach(info.List);
         }
-        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); AttachPopup(); }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); AttachPopup(); FitItems(); }
         void UpdateMetrics() { ItemHeight=Math.Max(Font.Height+8,Px(30)); }
-        protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); UpdateMetrics(); }
+        protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); UpdateMetrics(); if(IsHandleCreated) FitItems(); }
         protected override void OnMouseEnter(EventArgs e) { hovering=true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hovering=false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
@@ -913,8 +1168,15 @@ namespace LocalHdrMenu {
                 e.DrawFocusRectangle(); return;
             }
             if((e.State&DrawItemState.ComboBoxEdit)!=0) return;
+            DialogTheme.DrawBufferedRow(e,row=>{
+                DrawPopupRow(row);
+                // Native hover updates can redraw one row without sending WM_PAINT.
+                popup.PaintFrame(row.Graphics,e.Bounds.Location);
+            });
+        }
+        void DrawPopupRow(DrawItemEventArgs e) {
+            e.Graphics.Clear(DialogTheme.Surface);
             e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-            using(var brush=new SolidBrush(DialogTheme.Surface)) e.Graphics.FillRectangle(brush,e.Bounds);
             bool selected=e.Index>=0 && e.Index==ValueIndex;
             bool preview=e.Index>=0 && (e.State&DrawItemState.Selected)!=0;
             if(selected || preview) {
@@ -922,7 +1184,7 @@ namespace LocalHdrMenu {
                 using(var path=DialogTheme.Round(row,Px(5)))
                 using(var brush=new SolidBrush(selected?DialogTheme.Selection:ControlPaint.Light(DialogTheme.Surface,.13f))) e.Graphics.FillPath(brush,path);
             }
-            var bounds=e.Bounds; bounds.X+=Px(12); bounds.Width-=Px(40);
+            var bounds=e.Bounds; bounds.X+=Px(12); bounds.Width-=RowPadding;
             TextRenderer.DrawText(e.Graphics,e.Index<0?Text:GetItemText(Items[e.Index]),Font,bounds,Enabled?DialogTheme.Text:DialogTheme.Muted,
                 TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
             if(selected) {
@@ -941,7 +1203,7 @@ namespace LocalHdrMenu {
             var joined=DroppedDown?popup.FieldEdge:JoinedEdge.None;
             using(var path=Outline(ClientSize,joined))
             using(var fill=new SolidBrush(DialogTheme.Surface)) using(var pen=new Pen(edge)) { g.FillPath(fill,path); g.DrawPath(pen,path); }
-            var bounds=new Rectangle(Px(12),0,Math.Max(0,Width-Px(48)),Height);
+            var bounds=new Rectangle(Px(12),0,Math.Max(0,Width-FieldPadding),Height);
             int index=ValueIndex;
             string label=index>=0 && index<Items.Count ? GetItemText(Items[index]) : "";
             TextRenderer.DrawText(g,label,Font,bounds,Enabled?DialogTheme.Text:DialogTheme.Muted,
@@ -964,8 +1226,8 @@ namespace LocalHdrMenu {
         }
     }
     internal enum ButtonIcon {
-        None, EnableHdr, DisableHdr, Add, Brightness, Browse, Calibration, Close,
-        Copy, Delete, Edit, Location, Night, Play, Pause, Refresh, Save, Settings,
+        None, EnableHdr, DisableHdr, Add, Brightness, Browse, Calibration, Close, Crosshair,
+        Copy, Delete, Edit, More, Location, Night, Play, Pause, Refresh, Save, Settings,
         Update, Equalizer, Game, Keyboard, List, Monitor, Package, Search,
         Confirm, About, Exit, Download, Status, Waiting, Unavailable
     }
@@ -1117,6 +1379,14 @@ namespace LocalHdrMenu {
                         else { g.DrawLine(p,4,8,12,8); g.DrawLine(p,8,4,8,12); }
                     }
                     break;
+                case ButtonIcon.Crosshair:
+                    using(var p=Stroke(fill,1.9f)) {
+                        g.DrawEllipse(p,2.2f,2.2f,11.6f,11.6f);
+                        g.DrawLine(p,8,.95f,8,4.1f); g.DrawLine(p,8,11.9f,8,15.05f);
+                        g.DrawLine(p,.95f,8,4.1f,8); g.DrawLine(p,11.9f,8,15.05f,8);
+                    }
+                    g.FillEllipse(light,6.45f,6.45f,3.1f,3.1f);
+                    break;
                 case ButtonIcon.Brightness:
                     g.FillEllipse(fill,4,4,8,8);
                     using(var p=Stroke(fill,1.8f)) {
@@ -1180,6 +1450,9 @@ namespace LocalHdrMenu {
                         g.DrawLines(p,new[]{new Point(1,4),new Point(8,8),new Point(15,4)});
                         g.DrawLine(p,8,8,8,16); g.DrawLine(p,5,2,12,6);
                     }
+                    break;
+                case ButtonIcon.More:
+                    for(int x=1;x<=11;x+=5) g.FillEllipse(fill,x,6,4,4);
                     break;
                 case ButtonIcon.Edit:
                     g.FillPolygon(fill,new[]{new Point(1,15),new Point(2,10),new Point(9,3),new Point(13,7),new Point(6,14)});
@@ -1245,6 +1518,7 @@ namespace LocalHdrMenu {
         protected override void OnMouseUp(MouseEventArgs e) { pressed=false; Invalidate(); base.OnMouseUp(e); }
         protected override void OnPaint(PaintEventArgs e) {
             bool tab=AccessibleRole==AccessibleRole.PageTab, contrast=SystemInformation.HighContrast;
+            if(StepGlyph!=0 && !contrast) { DrawStep(e.Graphics); return; }
             Color foreground;
             if(tab) foreground=DrawTab(e.Graphics,contrast);
             else if(contrast) {
@@ -1264,18 +1538,29 @@ namespace LocalHdrMenu {
                 }
                 foreground=!Enabled?DialogTheme.Muted:Primary?DialogTheme.Background:DialogTheme.Text;
             }
-            if(StepGlyph!=0) {
-                // Center the symbol on the painted button, without font bearings
-                // or baseline spacing shifting the visible + / - strokes.
-                float x=(Width-1)/2f,y=(Height-1)/2f,arm=4*Font.Size/10f;
-                using(var pen=new Pen(foreground,Math.Max(1,Font.Size/10f))) {
-                    e.Graphics.DrawLine(pen,x-arm,y,x+arm,y);
-                    if(StepGlyph>0) e.Graphics.DrawLine(pen,x,y-arm,x,y+arm);
-                }
-            } else if(icon!=ButtonIcon.None) DrawIconLabel(e.Graphics,foreground,tab,contrast);
+            if(icon!=ButtonIcon.None) DrawIconLabel(e.Graphics,foreground,tab,contrast);
             else TextRenderer.DrawText(e.Graphics,Text,Font,ClientRectangle,foreground,
                 TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
-            if(Focused && ShowFocusCues) { var rect=ClientRectangle; rect.Inflate(-5,-5); ControlPaint.DrawFocusRectangle(e.Graphics,rect); }
+            if(Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics,Rectangle.Inflate(ClientRectangle,-5,-5));
+        }
+        void DrawStep(Graphics g) {
+            g.Clear(Parent==null?BackColor:Parent.BackColor);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            g.PixelOffsetMode=PixelOffsetMode.Half;
+            bool time=Parent is BrightnessTimeInput;
+            float scale=Font.Size/10f,x=Width/2f,y=Height/2f,arm=(time?5f:4.5f)*scale;
+            Color ink=Enabled?DialogTheme.Text:DialogTheme.Muted;
+            if(Enabled && (pressed || hovering || (Focused && ShowFocusCues))) {
+                float height=Math.Min((time?32:26)*scale,Height-2*scale);
+                var bounds=new RectangleF(2*scale,y-height/2,Width-4*scale,height);
+                using(var path=DialogTheme.Round(bounds,5*scale))
+                using(var fill=new SolidBrush(pressed?DialogTheme.Accent:Color.FromArgb(62,92,85))) g.FillPath(fill,path);
+                ink=pressed?DialogTheme.Background:Color.FromArgb(222,255,244);
+            }
+            using(var pen=new Pen(ink,1.6f*scale) {StartCap=LineCap.Round,EndCap=LineCap.Round}) {
+                g.DrawLine(pen,x-arm,y,x+arm,y);
+                if(StepGlyph>0) g.DrawLine(pen,x,y-arm,x,y+arm);
+            }
         }
         Color DrawTab(Graphics g,bool contrast) {
             Color page=Parent==null?BackColor:Parent.BackColor;
@@ -1332,6 +1617,7 @@ namespace LocalHdrMenu {
         }
         readonly System.Collections.Generic.List<TabButton> buttons=new System.Collections.Generic.List<TabButton>();
         int selected=-1;
+        internal event Action SelectedIndexChanging;
         public event EventHandler SelectedIndexChanged;
         readonly bool redrawStrip;
         public DialogTabs() : this(false) { }
@@ -1369,6 +1655,7 @@ namespace LocalHdrMenu {
         }
         void SelectPage(int index) {
             int previous=selected;
+            if(SelectedIndexChanging!=null) SelectedIndexChanging();
             SuspendLayout();
             try {
                 selected=index;
@@ -1449,7 +1736,6 @@ namespace LocalHdrMenu {
             [StructLayout(LayoutKind.Sequential)]
             struct ItemRect { public int Left,Top,Right,Bottom; }
             [DllImport("user32.dll",EntryPoint="SendMessageW")] static extern IntPtr GetItemRectangle(IntPtr window,int message,IntPtr index,ref ItemRect rect);
-            [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wparam,IntPtr lparam);
             // ColumnClick supplies only a column index. Keep the native header's
             // mouse-down target until it finishes dispatching the click.
             sealed class HeaderInput : NativeWindow {
@@ -1459,7 +1745,8 @@ namespace LocalHdrMenu {
                 protected override void WndProc(ref Message m) {
                     if(m.Msg==0x201 || m.Msg==0x203) {
                         int x=(short)m.LParam.ToInt64();
-                        OnCheck=x>=0 && x<list.CheckSlot;
+                        // The right inset is the separate sort target, even when the arrow is hidden.
+                        OnCheck=x>=0 && x<list.Columns[0].Width-list.Inset;
                     }
                     base.WndProc(ref m);
                     if(m.Msg==0x202) OnCheck=false;
@@ -1476,6 +1763,9 @@ namespace LocalHdrMenu {
                 base.OnHandleCreated(e);
                 header=new HeaderInput(this);
                 header.AssignHandle(SendMessage(Handle,0x101f /* LVM_GETHEADER */,IntPtr.Zero,IntPtr.Zero));
+                // Otherwise the native resize grip intercepts clicks on the checkbox sort arrow.
+                const int style=-16,noSizing=0x0800; // GWL_STYLE, HDS_NOSIZING
+                DialogForm.SetWindowLong(header.Handle,style,DialogForm.GetWindowLong(header.Handle,style)|noSizing);
                 if(Parent!=null) Parent.PerformLayout();
             }
             protected override void OnHandleDestroyed(EventArgs e) {
@@ -1531,10 +1821,9 @@ namespace LocalHdrMenu {
                     var cell=row;
                     for(int column=0;column<Columns.Count;column++) {
                         cell.Width=Columns[column].Width;
-                        if(column==ActionsColumn)
-                            TextRenderer.DrawText(graphics,item.SubItems[column].Text,Font,cell,DialogTheme.Text,
-                                TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine);
-                        else DialogTheme.DrawListCell(this,graphics,item,column,cell,column==0?CheckSlot:0);
+                        if(column==0) DrawColumnCheck(graphics,cell,item.Checked?CheckState.Checked:CheckState.Unchecked,Enabled);
+                        else if(column==ActionsColumn) DrawActions(graphics,cell,index,selected);
+                        else DrawColumnText(graphics,item.SubItems[column].Text,cell,DialogTheme.Muted);
                         if(column<ActionsColumn) DrawColumnDivider(graphics,divider,cell);
                         cell.X+=cell.Width;
                     }
@@ -1544,11 +1833,10 @@ namespace LocalHdrMenu {
                 return true;
             }
             public Action<ListViewItem> Toggle;
+            internal override bool CanDelete(int index) { return Games[index].CanRemove; }
             internal const int ExecutableColumn=1, DetectedColumn=3, ActionsColumn=4;
             public Action ToggleAll;
             public Action<bool> SortRows;
-            int CheckSlot { get { return Math.Max(24,Font.Height*3/2); } }
-            int ArrowHalfWidth { get { return Math.Max(5,Font.Height/4); } }
             CheckState headerState;
             public bool SortedByEnabled { get { return SortColumn==0; } }
             public void SetHeaderState(CheckState state) {
@@ -1570,30 +1858,21 @@ namespace LocalHdrMenu {
                     if(e.ColumnIndex<ActionsColumn) DrawColumnDivider(graphics,divider,cell);
                     graphics.DrawLine(divider,cell.Left,cell.Bottom-1,cell.Right-1,cell.Bottom-1);
                 }
-                var label=cell;
-                label.Inflate(e.ColumnIndex==ActionsColumn?-4:-12,0);
+                int inset=Inset;
+                var label=Rectangle.Inflate(cell,-inset,0);
                 bool sorted=e.ColumnIndex==SortColumn;
                 string title=sorted?(string)e.Header.Tag:e.Header.Text;
-                if(e.ColumnIndex==0) {
-                    int side=(int)Math.Round(16*graphics.DpiX/96f);
-                    var box=new Rectangle(cell.Left+(CheckSlot-side)/2,cell.Top+(cell.Height-side)/2,side,side);
-                    if(contrast) {
-                        var state=headerState==CheckState.Unchecked?ButtonState.Normal:ButtonState.Checked;
-                        if(VirtualListSize==0) state|=ButtonState.Inactive;
-                        if(headerState==CheckState.Indeterminate) ControlPaint.DrawMixedCheckBox(graphics,box,state);
-                        else ControlPaint.DrawCheckBox(graphics,box,state);
-                    } else DialogTheme.DrawCheck(graphics,box,headerState,VirtualListSize>0,false,false);
-                }
+                if(e.ColumnIndex==0) DrawColumnCheck(graphics,cell,headerState,VirtualListSize>0);
                 if(sorted) {
-                    int half=ArrowHalfWidth, height=half+1;
-                    int right=cell.Right-half-4, top=cell.Top+(cell.Height-height)/2;
+                    int half=e.ColumnIndex==0?inset/3:inset/2, height=half+1;
+                    int right=cell.Right-(e.ColumnIndex==0?3:inset+1), top=cell.Top+(cell.Height-height)/2;
                     int baseY=Descending?top:top+height;
                     using(var fill=new SolidBrush(ink)) graphics.FillPolygon(fill,new[]{
                         new Point(right-2*half,baseY),new Point(right,baseY),
                         new Point(right-half,Descending?top+height:top)});
                     label.Width=Math.Max(0,right-2*half-4-label.Left);
                 }
-                var flags=TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine;
+                var flags=DialogTheme.ColumnText;
                 if(e.Header.TextAlign==HorizontalAlignment.Center) flags|=TextFormatFlags.HorizontalCenter;
                 if(e.ColumnIndex!=0 && label.Width>0) TextRenderer.DrawText(graphics,title,Font,label,ink,flags);
             }
@@ -1653,12 +1932,11 @@ namespace LocalHdrMenu {
                 sortValue="GameListSort."+(section=="Installed" ? "Defaults" : section);
                 VirtualMode=true; CheckBoxes=true;
                 Columns.Add("Enabled",""); Columns.Add("Executable","Executable"); Columns.Add("Status","Status"); Columns.Add("Detected","First detected");
-                Columns.Add("More",48,HorizontalAlignment.Center);
+                Columns.Add("Actions",48,HorizontalAlignment.Center);
                 RestoreSort();
                 if(SystemInformation.HighContrast) {
                     OwnerDraw=true;
                     DrawColumnHeader+=delegate(object sender,DrawListViewColumnHeaderEventArgs e) { DrawHeader(e); };
-                    DrawItem+=delegate(object sender,DrawListViewItemEventArgs e) { e.DrawDefault=true; };
                 }
                 singleClickTimer.Tick+=delegate { CommitSingleClick(); };
             }
@@ -1667,6 +1945,12 @@ namespace LocalHdrMenu {
                 var item=pendingCheck;
                 pendingCheck=null;
                 if(item!=null && Toggle!=null) Toggle(item);
+            }
+            internal override void InvokeAction(ButtonIcon icon) {
+                if(icon!=ButtonIcon.More) { base.InvokeAction(icon); return; }
+                if(SelectedIndices.Count!=1) return;
+                var item=Items[SelectedIndices[0]];
+                OpenMenu(item,new Point(ActionLeft+ActionCount*ActionWidth,item.Bounds.Bottom),true);
             }
             protected override void OnLeave(EventArgs e) {
                 CommitSingleClick();
@@ -1701,13 +1985,10 @@ namespace LocalHdrMenu {
                     var hit=HitTest(p);
                     if(hit.Item!=null && hit.SubItem==hit.Item.SubItems[ActionsColumn]) {
                         CommitSingleClick();
-                        Focus();
-                        hit.Item.Selected=hit.Item.Focused=true;
-                        var cell=hit.SubItem.Bounds;
-                        OpenMenu(hit.Item,new Point(cell.Right,cell.Bottom),true);
+                        base.WndProc(ref m);
                         return;
                     }
-                    bool onCheck=hit.Item!=null && p.X>=hit.Item.Bounds.Left && p.X<hit.Item.Bounds.Left+CheckSlot;
+                    bool onCheck=hit.Item!=null && p.X>=0 && p.X<Columns[0].Width;
                     if(m.Msg==0x0203) {
                         singleClickTimer.Stop();
                         pendingCheck=null;
@@ -1768,8 +2049,8 @@ namespace LocalHdrMenu {
                 int border=BorderStyle==BorderStyle.Fixed3D ? SystemInformation.Border3DSize.Width*2 : 0;
                 int available=ClientSize.Width;
                 int scrollbar=Math.Max(0,Width-available-border);
-                int actions=Math.Min(available,Math.Max(40,Font.Height*3)+Math.Max(0,SystemInformation.VerticalScrollBarWidth-scrollbar));
-                int check=Math.Min(available-actions,CheckSlot+3*ArrowHalfWidth+6);
+                int actions=Math.Min(available,3*ActionWidth+Math.Max(0,SystemInformation.VerticalScrollBarWidth-scrollbar));
+                int check=Math.Min(available-actions,CheckSize+1+2*Inset);
                 int width=available-actions-check;
                 int executable=width*44/100, status=width*34/100;
                 if(Columns[0].Width!=check) Columns[0].Width=check;
@@ -1793,10 +2074,10 @@ namespace LocalHdrMenu {
             int i=tabs.SelectedIndex;
             return !String.IsNullOrEmpty(SelectedExecutable) && rows[i][lists[i].SelectedIndices[0]].CanRemove;
         } }
-        public readonly Button EditCustomButton = new DialogButton(ButtonIcon.Edit);
-        public readonly Button UpdateCommunityButton = new DialogButton(ButtonIcon.Update);
+        public readonly Button UpdateCommunityButton = new DialogButton(ButtonIcon.Update) {Text="Update community list"};
+        internal readonly SaveStatusLabel CommunityUpdateStatus;
         public readonly CheckBox UseCommunityApps = new DialogCheckBox { Text="Use community app list" };
-        public readonly Button AddRunningButton = new DialogButton(ButtonIcon.Add), AddGameButton = new DialogButton(ButtonIcon.Add);
+        public readonly Button AddRunningButton = new DialogButton(ButtonIcon.Crosshair), AddGameButton = new DialogButton(ButtonIcon.Add);
         public readonly ToolStripMenuItem EditRuleButton=new ToolStripMenuItem("Game settings"), LaunchButton=new ToolStripMenuItem("Launch with HDR"), ShortcutButton=new ToolStripMenuItem("Create shortcut");
         public string SelectedExecutable { get {
             int index=tabs.SelectedIndex;
@@ -1821,18 +2102,22 @@ namespace LocalHdrMenu {
             AutoScaleDimensions=new SizeF(96,96); AutoScaleMode=AutoScaleMode.Dpi;
             ClientSize=new Size(880,footer==null?660:660-SettingsFooterHeight); MinimumSize=footer==null?new Size(896,699):Size.Empty;
             StartPosition=FormStartPosition.CenterScreen;
-            DialogTheme.AddSettingsHeader(this,Text,"Click the header checkbox to toggle all games in this tab. Click just to its right to sort by check state.");
+            var descriptions=new[]{
+                "Choose which games turn on HDR automatically and see when each was first detected.",
+                "See which games on this PC match the community list. Choose Refresh to scan again.",
+                "Add games manually and manage exclusions. Double-click a game to edit its HDR settings."
+            };
+            var caption=DialogTheme.AddSettingsHeader(this,Text,descriptions[0]);
             itemMenu.Renderer=new TrayMenuRenderer(); itemMenu.ShowImageMargin=false;
             itemMenu.Font=Font; itemMenu.MinimumSize=new Size(180,0);
             TrayMenuTheme.ApplyCorners(itemMenu);
             var toggle=itemMenu.Items.Add("Disable game");
-            var separator=new ToolStripSeparator();
-            itemMenu.Items.AddRange(new ToolStripItem[]{separator,EditRuleButton,LaunchButton,ShortcutButton,RemoveButton});
+            itemMenu.Items.AddRange(new ToolStripItem[]{new ToolStripSeparator(),LaunchButton,ShortcutButton});
             toggle.Click+=delegate {
                 var list=lists[tabs.SelectedIndex];
                 if(list.SelectedIndices.Count==1) list.Toggle(list.Items[list.SelectedIndices[0]]);
             };
-            Disposed+=delegate {itemMenu.Dispose();};
+            Disposed+=delegate {itemMenu.Dispose(); EditRuleButton.Dispose(); RemoveButton.Dispose();};
             tabs.SetBounds(0,122,ClientSize.Width,660-SettingsFooterHeight-122);
             tabs.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
             var sectionIcons=new[]{ButtonIcon.Search,ButtonIcon.Package,ButtonIcon.Edit};
@@ -1912,32 +2197,39 @@ namespace LocalHdrMenu {
                     else itemMenu.Show(list,position);
                 };
                 list.ItemActivate+=delegate { if(EditRuleButton.Enabled) EditRuleButton.PerformClick(); };
-                list.FitColumns();
+                list.SetListActions(AddGameButton,EditRuleButton,RemoveButton,canAdd:i==2);
                 lists[i]=list; page.Controls.Add(list); tabs.TabPages.Add(page);
                 string[] hints={"No games detected yet.\r\nKnown games appear here while auto-enable HDR is on.","No community games to show.\r\nUpdate the community list to check for games.","Your custom list is empty.\r\nChoose Add game or Add running game to get started."};
                 var empty=new Label {Text=hints[i],TextAlign=ContentAlignment.MiddleCenter,Dock=DockStyle.Fill,Tag="muted"};
-                emptyStates[i]=empty; page.Controls.Add(empty);
+                emptyStates[i]=empty;
+                if(i==2) {
+                    empty.Dock=DockStyle.None;
+                    empty.Bounds=new Rectangle(0,list.Font.Height*2,list.Width,list.Height-list.Font.Height*2);
+                    empty.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+                    list.Controls.Add(empty);
+                } else page.Controls.Add(empty);
             }
             RefreshButton.Text="Refresh"; RefreshButton.SetBounds(0,74,100,38);
             UseCommunityApps.SetBounds(RefreshButton.Right+16,74,220,38);
-            AddGameButton.Text="Add game"; AddGameButton.SetBounds(ClientSize.Width-130,74,130,38);
-            AddRunningButton.Text="Add running game"; AddRunningButton.SetBounds(AddGameButton.Left-180,74,170,38);
-            RemoveButton.ToolTipText="Remove a local entry or detection. To turn off a community default, uncheck its row.";
+            AddRunningButton.Text="Add running game"; AddRunningButton.SetBounds(ClientSize.Width-170,74,170,38);
+            AddGameButton.Text="Add game"; AddGameButton.SetBounds(AddRunningButton.Left-140,74,130,38);
             if(footer==null) footer=CreateSettingsFooter();
-            UpdateCommunityButton.Text="Update community list"; UpdateCommunityButton.SetBounds(0,SettingsMargin,220,38);
-            EditCustomButton.Text="Edit custom list"; EditCustomButton.SetBounds(UpdateCommunityButton.Right+10,SettingsMargin,160,38);
-            footer.Controls.AddRange(new Control[]{UpdateCommunityButton,EditCustomButton});
+            CommunityUpdateStatus=AddFooterAction(footer,UpdateCommunityButton,"CommunityUpdateStatus");
             RefreshButton.Anchor=AnchorStyles.Top|AnchorStyles.Left;
             AddRunningButton.Anchor=AddGameButton.Anchor=AnchorStyles.Top|AnchorStyles.Right;
-            Controls.AddRange(new Control[] {RefreshButton,AddRunningButton,AddGameButton,UseCommunityApps,tabs});
+            Controls.AddRange(new Control[] {RefreshButton,UseCommunityApps,AddGameButton,AddRunningButton,tabs});
             foreach(var list in lists) list.SelectedIndexChanged+=delegate { UpdateActions(); };
-            tabs.SelectedIndexChanged+=delegate { UpdateActions(); };
+            tabs.SelectedIndexChanged+=delegate {
+                caption.Text=descriptions[tabs.SelectedIndex];
+                UpdateActions();
+            };
             DialogTheme.Apply(this);
             FormClosing+=delegate { CommitPendingClicks(); };
             FinishRows();
         }
         internal void CommitPendingClicks() { foreach(var list in lists) list.CommitSingleClick(); }
         void UpdateActions() {
+            AddGameButton.Visible=lists[tabs.SelectedIndex].CanAdd;
             EditRuleButton.Enabled=LaunchButton.Enabled=ShortcutButton.Enabled=!String.IsNullOrEmpty(SelectedExecutable);
             RemoveButton.Enabled=CanRemoveSelected;
         }
@@ -1980,7 +2272,7 @@ namespace LocalHdrMenu {
                 lists[i].VirtualListSize=rows[i].Count;
                 lists[i].EndUpdate(); lists[i].AutomationRowsChanged(); UpdateSectionCaption(i);
                 bool hasGames=rows[i].Count>0;
-                lists[i].Visible=hasGames;
+                lists[i].Visible=hasGames || emptyStates[i].Parent==lists[i];
                 emptyStates[i].Visible=!hasGames;
                 if(hasGames) lists[i].Parent.PerformLayout();
                 lists[i].FitColumns();
@@ -2149,10 +2441,10 @@ namespace LocalHdrMenu {
         }
         void LayoutInput() {
             if(Editor==null) return;
-            float scale=Font.Size/10f; int side=(int)(32*scale),pad=(int)(8*scale);
-            decrease.SetBounds(Width-2*side-pad, pad/2,side,Height-pad);
-            increase.SetBounds(Width-side-pad/2,pad/2,side,Height-pad);
-            Editor.SetBounds(pad,Math.Max(2,(Height-Editor.PreferredHeight)/2),Math.Max(30,Width-2*side-3*pad),Editor.PreferredHeight);
+            float scale=Font.Size/10f; int side=(int)Math.Round(34*scale),pad=(int)Math.Round(4*scale);
+            decrease.SetBounds(Width-2*side-pad,pad,side,Height-2*pad);
+            increase.SetBounds(Width-side-pad,pad,side,Height-2*pad);
+            Editor.SetBounds(2*pad,Math.Max(2,(Height-Editor.PreferredHeight)/2),Math.Max(30,decrease.Left-4*pad),Editor.PreferredHeight);
         }
         protected override void OnResize(EventArgs e) { base.OnResize(e); LayoutInput(); }
         void UpdateEditorFont() {
@@ -2218,18 +2510,15 @@ namespace LocalHdrMenu {
         readonly System.Windows.Forms.Timer locationTimer=new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer saveTimer=new System.Windows.Forms.Timer {Interval=300};
         internal Guid EditId { get; private set; }
-        bool savingDisplay;
-        internal event Action SettingsEdited;
+        internal event Action EditStarted,SettingsEdited;
         string validationMessage,availabilityMessage;
         DateTime validDayStart=DateTime.Today.AddHours(8),validNightStart=DateTime.Today.AddHours(18);
-        bool locationExpanded;
         string solarSummary="",solarKey="";
         bool busy, hdrOff;
         public string SwitchingMode { get { return Switching.ValueIndex==1?"Schedule":Switching.ValueIndex==2?"NightLight":Switching.ValueIndex==3?"SunriseSunset":"Manual"; } }
         public readonly TrackBar Slider = new DialogSlider();
         public readonly CheckBox Restore = new DialogCheckBox();
-        internal readonly SaveStatusLabel SaveStatus=new SaveStatusLabel();
-        public Label Status { get { return SaveStatus; } }
+        public readonly Label Status=new Label {TextAlign=ContentAlignment.MiddleLeft};
         readonly Label value = new Label();
         bool initializing = true;
 
@@ -2256,11 +2545,7 @@ namespace LocalHdrMenu {
             Runtime.Dock=DockStyle.Bottom; Runtime.Height=40; Runtime.Tag="muted"; Runtime.AutoEllipsis=true;
             caption.Controls.AddRange(new Control[]{readoutTitle,Runtime});
             readout.Controls.Add(value,0,0); readout.Controls.Add(caption,1,0);
-            Slider.Dock=DockStyle.Fill;
-            manualSliderRow.Controls.Add(Slider);
-            Slider.Minimum=0; Slider.Maximum=100;
-            Slider.TickStyle=TickStyle.None; Slider.LargeChange=10;
-            Slider.AccessibleName="SDR content brightness";
+            DialogSlider.AddBrightnessRow(manualSliderRow,Slider,manualSliderRow.DisplayRectangle,"SDR content brightness");
             Slider.Value=LevelPercent(level);
             Slider.ValueChanged += delegate { if (!initializing) { SelectedLevel=(uint)(1000+50*Slider.Value); LevelEdited=true; } UpdateValue(); };
             periods.Size=new Size(552,126); periods.ColumnCount=2; periods.RowCount=1;
@@ -2275,10 +2560,11 @@ namespace LocalHdrMenu {
             DaySlider.Value=NightSlider.Value=Slider.Value;
             DaySlider.ValueChanged+=delegate { if(!initializing) DayLevel=(uint)(1000+50*DaySlider.Value); UpdateValue(); };
             NightSlider.ValueChanged+=delegate { if(!initializing) NightLevel=(uint)(1000+50*NightSlider.Value); UpdateValue(); };
-            var switching=switchingCard=new BrightnessCard {Size=new Size(552,204)};
-            switching.Controls.Add(new Label {Text="Switching",Font=new Font("Segoe UI Semibold",11),Location=new Point(16,12),AutoSize=true});
+            var switching=switchingCard=new BrightnessCard {Size=new Size(552,188)};
+            var heading=new Label {Text="Switching",Font=new Font("Segoe UI Semibold",11),Left=16,AutoSize=true,TextAlign=ContentAlignment.MiddleLeft};
+            switching.Controls.Add(heading);
             Switching.Items.AddRange(new object[]{"Manual","Custom schedule","Follow Windows Night Light","Sunrise & sunset (location)"});
-            Switching.SetBounds(16,42,520,34); Switching.SelectedIndex=0;
+            Switching.Top=12; Switching.SelectedIndex=0;
             Switching.SelectedIndexChanged+=delegate {
                 if(!initializing && Switching.SelectedIndex==0) {
                     // Manual mode disables the time fields. Discard an invalid time draft.
@@ -2287,18 +2573,36 @@ namespace LocalHdrMenu {
                 }
                 RefreshControls(); UpdateValue();
             };
-            dayLabel.Text="Day starts"; dayLabel.SetBounds(16,84,250,24);
-            nightLabel.Text="Night starts"; nightLabel.SetBounds(286,84,250,24);
+            dayLabel.Text="Day starts"; dayLabel.SetBounds(16,60,250,24);
+            nightLabel.Text="Night starts"; nightLabel.SetBounds(286,60,250,24);
             dayLabel.Tag=nightLabel.Tag="muted";
-            DayStart.SetBounds(16,110,250,46); NightStart.SetBounds(286,110,250,46);
+            DayStart.SetBounds(16,86,250,46); NightStart.SetBounds(286,86,250,46);
             DayStart.Value=DateTime.Today.AddHours(8); NightStart.Value=DateTime.Today.AddHours(18);
             DayStart.AccessibleName="Day starts"; NightStart.AccessibleName="Night starts";
-            scheduleHint.SetBounds(16,164,520,34); scheduleHint.Tag="muted";
-            LocationStatus.SetBounds(16,202,520,38); LocationStatus.Tag="muted";
-            RefreshLocation.Text="Refresh location"; RefreshLocation.SetBounds(16,248,250,32);
-            LocationSettings.Text="Windows location settings"; LocationSettings.SetBounds(286,248,250,32);
+            scheduleHint.Location=new Point(16,140); scheduleHint.Tag="muted";
+            scheduleHint.TextChanged+=delegate { switching.PerformLayout(); };
+            LocationStatus.SetBounds(16,182,520,38); LocationStatus.Tag="muted";
+            RefreshLocation.Text="Refresh location"; RefreshLocation.SetBounds(16,228,250,32);
+            LocationSettings.Text="Windows location settings"; LocationSettings.SetBounds(286,228,250,32);
             RefreshLocation.Click+=delegate { BrightnessLocation.Request(true); RefreshLocationStatus(); };
             switching.Controls.AddRange(new Control[]{Switching,dayLabel,DayStart,nightLabel,NightStart,scheduleHint,LocationStatus,RefreshLocation,LocationSettings});
+            switching.Layout+=delegate {
+                int pad=DayStart.Left, width=Math.Max(0,switching.ClientSize.Width-2*pad);
+                int fields=Math.Max(0,width-pad), half=fields/2;
+                heading.Top=Switching.Top+(Switching.Height-heading.Height)/2;
+                Switching.Left=pad+width-Switching.Width;
+                scheduleHint.Width=LocationStatus.Width=width;
+                // Keep the extra height of wrapped lines without adding the label's default padding.
+                int wrapHeight=scheduleHint.GetPreferredSize(new Size(width,0)).Height-scheduleHint.PreferredHeight;
+                scheduleHint.Height=scheduleHint.Font.Height+wrapHeight;
+                int gap=scheduleHint.Top-DayStart.Bottom;
+                LocationStatus.Top=scheduleHint.Bottom+gap;
+                RefreshLocation.Top=LocationSettings.Top=LocationStatus.Bottom+gap;
+                switching.Height=(SwitchingMode=="SunriseSunset"?RefreshLocation.Bottom:scheduleHint.Bottom)+Switching.Top;
+                dayLabel.Width=DayStart.Width=RefreshLocation.Width=half;
+                nightLabel.Left=NightStart.Left=LocationSettings.Left=DayStart.Right+pad;
+                nightLabel.Width=NightStart.Width=LocationSettings.Width=fields-half;
+            };
             var behavior=new Panel {Size=new Size(552,96)};
             behavior.Controls.Add(new Label {Text="Restore brightness",Font=new Font("Segoe UI Semibold",11),AutoSize=true,Location=new Point(0,2)});
             Restore.Text="When HDR turns on";
@@ -2320,8 +2624,15 @@ namespace LocalHdrMenu {
             shortcuts.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             shortcuts.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50)); shortcuts.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));
             Calibrate.Dock=NightLightSettings.Dock=DockStyle.Fill;
-            Calibrate.Margin=new Padding(0,0,6,0); NightLightSettings.Margin=new Padding(6,0,0,0);
+            Calibrate.Margin=Padding.Empty; NightLightSettings.Margin=new Padding(6,0,0,0);
             shortcuts.Controls.Add(Calibrate,0,0); shortcuts.Controls.Add(NightLightSettings,1,0);
+            shortcuts.SetColumnSpan(Calibrate,2);
+            Switching.SelectedIndexChanged+=delegate {
+                if(SettingsColumns!=null) return;
+                bool split=SwitchingMode=="NightLight";
+                Calibrate.Margin=new Padding(0,0,split?NightLightSettings.Margin.Left:0,0);
+                shortcuts.SetColumnSpan(Calibrate,split?1:2);
+            };
             standaloneRows.Padding=new Padding(16,16,16,0);
             foreach(Control c in new Control[]{title,monitor,levelColumn,switching,shortcuts,HdrSettings}) AddSettingsRow(standaloneRows,c);
             Body.Controls.Add(standaloneRows);
@@ -2354,7 +2665,7 @@ namespace LocalHdrMenu {
             if(initializing || SettingsEdited==null) return;
             // Ignore acknowledgements for an older edit, even if only a checkbox or time changed.
             EditId=Guid.NewGuid();
-            SaveStatus.ClearFeedback();
+            if(EditStarted!=null) EditStarted();
             saveTimer.Stop();
             saveTimer.Start();
         }
@@ -2371,7 +2682,7 @@ namespace LocalHdrMenu {
                 validationMessage=null;
                 SettingsEdited();
             } catch(FormatException error) { validationMessage=error.Message; }
-            SaveStatus.SetIdleText(validationMessage ?? availabilityMessage);
+            Status.Text=validationMessage ?? availabilityMessage;
         }
         // The shared window has room for two columns. Keep the same controls and
         // validation as the narrow editor and let each column wrap independently.
@@ -2383,19 +2694,15 @@ namespace LocalHdrMenu {
             SettingsColumns=columns;
             var left=levelColumn; var right=SettingsColumn();
             left.Margin=new Padding(0,0,7,0); right.Margin=new Padding(7,0,0,0);
+            // Both columns need room for the longer restore checkbox when Windows caps the editor width.
+            Body.Layout+=delegate {
+                int label=TextRenderer.MeasureText(Enforce.Text,Enforce.Font).Width;
+                Body.AutoScrollMinSize=new Size(2*(label+DialogCheckBox.LabelInset(Enforce.Font)+left.Margin.Right),0);
+            };
             columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));
             columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));
             columns.Controls.Add(left,0,0); columns.Controls.Add(right,1,0);
-            foreach(Control c in new Control[]{Switching,scheduleHint,LocationStatus})
-                c.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
             LocationSettings.Text="Location settings";
-            switchingCard.SizeChanged+=delegate {
-                int pad=Switching.Left, gap=pad, half=(Switching.Width-gap)/2;
-                foreach(Control c in new Control[]{dayLabel,DayStart,RefreshLocation}) c.Width=half;
-                foreach(Control c in new Control[]{nightLabel,NightStart,LocationSettings}) {
-                    c.Left=pad+half+gap; c.Width=Switching.Width-half-gap;
-                }
-            };
             Calibrate.Dock=NightLightSettings.Dock=DockStyle.None;
             Calibrate.Height=NightLightSettings.Height=36;
             foreach(Control c in new Control[]{switchingCard,Calibrate,HdrSettings,NightLightSettings}) AddSettingsRow(right,c);
@@ -2423,11 +2730,11 @@ namespace LocalHdrMenu {
                     SystemInformation.HighContrast?icon.ForeColor:Color.Empty,icon.BackColor);
             };
             var title=new Label {Text=label,Font=new Font("Segoe UI Semibold",11),Location=new Point(40,12),AutoSize=true};
-            number.SetBounds(12,42,220,40); number.Font=new Font("Segoe UI Semibold",21);
-            slider.SetBounds(8,86,244,30); slider.Minimum=0; slider.Maximum=100; slider.TickStyle=TickStyle.None; slider.LargeChange=10;
-            slider.AccessibleName=label+" SDR brightness";
-            slider.Anchor=number.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
-            card.Controls.AddRange(new Control[]{icon,title,number,slider}); return card;
+            number.SetBounds(12,42,card.ClientSize.Width-24,40); number.Font=new Font("Segoe UI Semibold",21);
+            number.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
+            card.Controls.AddRange(new Control[]{icon,title,number});
+            DialogSlider.AddBrightnessRow(card,slider,new Rectangle(8,86,244,30),label+" SDR brightness");
+            return card;
         }
         public void LoadSettings(uint day,uint night,string mode,int dayStart,int nightStart,bool enforce) {
             initializing=true; DayLevel=day; NightLevel=night;
@@ -2455,7 +2762,7 @@ namespace LocalHdrMenu {
             if(NightLevel==0) { NightLevel=level; NightSlider.Value=Slider.Value; }
             initializing=false; UpdateValue();
         }
-        public void RefreshAvailability(bool available, bool busy, string message, bool saving=false, bool hdrOff=false) {
+        public void RefreshAvailability(bool available, bool busy, string message, bool hdrOff=false) {
             CanAdjust=available; this.busy=busy; this.hdrOff=hdrOff;
             // Move the thumb for display only. A history refresh must never queue an edit.
             initializing=true;
@@ -2463,15 +2770,8 @@ namespace LocalHdrMenu {
             initializing=false;
             Restore.Enabled=!String.IsNullOrEmpty(PreferenceKey) && SelectedLevel>=1000 && SelectedLevel<=6000 && !busy;
             availabilityMessage=message;
-            SaveStatus.SetIdleText(validationMessage ?? availabilityMessage);
-            if(busy && saving && !savingDisplay && validationMessage==null) SaveStatus.BeginSaving();
-            if(savingDisplay && !saving) SaveStatus.ClearUnconfirmed();
-            savingDisplay=busy && saving;
+            Status.Text=validationMessage ?? availabilityMessage;
             RefreshControls(); UpdateValue();
-        }
-        internal void ShowSaved() {
-            LevelEdited=false;
-            SaveStatus.Confirm(String.IsNullOrEmpty(PreferenceKey)?"\u2713 Applied":DialogTheme.SavedText);
         }
         void RefreshControls() {
             bool known=SelectedLevel>=1000 && SelectedLevel<=6000;
@@ -2493,10 +2793,6 @@ namespace LocalHdrMenu {
             nightLabel.Text=location?"Fallback night starts":"Night starts";
             LocationStatus.Visible=RefreshLocation.Visible=LocationSettings.Visible=location;
             RefreshLocation.Enabled=LocationSettings.Enabled=!busy;
-            if(switchingCard!=null && location!=locationExpanded) {
-                int shift=(int)Math.Round(88*DayStart.Height/46.0)*(location?1:-1);
-                switchingCard.Height+=shift; locationExpanded=location;
-            }
             scheduleHint.Text=location?"Day at sunrise, night at sunset. These 24-hour times are the fallback.":SwitchingMode=="NightLight"?"24-hour local time. Used if Night Light cannot be read.":scheduled?"24-hour local time. Select hours or minutes; use + / - or arrow keys.":"Use the manual brightness slider to adjust the level.";
             if(location && !initializing && Visible) RefreshLocationStatus();
         }

@@ -11,6 +11,15 @@ using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+public static class OverlayProbe {
+    [DllImport("user32")] static extern bool GetLayeredWindowAttributes(IntPtr hwnd,out int key,out byte alpha,out int flags);
+    public static byte Opacity(IntPtr hwnd) {
+        int key,flags; byte alpha;
+        if(!GetLayeredWindowAttributes(hwnd,out key,out alpha,out flags) || (flags&2)==0)
+            throw new Exception("Save overlay has no layered opacity");
+        return alpha;
+    }
+}
 public sealed class RepaintDuringMove : NativeWindow {
     [DllImport("user32")] static extern bool RedrawWindow(IntPtr window,IntPtr rect,IntPtr region,uint flags);
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr window);
@@ -68,6 +77,43 @@ function Check-PanelBounds($Parent,$Scale) {
         if ($child -is [Windows.Forms.Panel]) { Check-PanelBounds $child $Scale }
     }
 }
+function Check-BrightnessLayout($Editor,$Scale) {
+    $field=$Editor.Switching
+    $card=$field.Parent
+    $title=$card.Controls | Where-Object Text -eq 'Switching'
+    $pad=$title.Left
+    $day=$Editor.DayStart
+    $night=$Editor.NightStart
+    Assert ($pad -gt 0 -and $card.ClientSize.Width-$field.Right -eq $pad -and $title.Right -lt $field.Left) "Uneven Switching header at scale $Scale ($($card.Width)px card)"
+    Assert ([Math]::Abs(($title.Top+$title.Bottom)-($field.Top+$field.Bottom)) -le 1 -and $field.Bottom -lt $day.Top) "Misaligned Switching header at scale $Scale"
+    Assert ($day.Left -eq $pad -and $night.Right -eq $field.Right -and $night.Left-$day.Right -eq $pad -and [Math]::Abs($night.Width-$day.Width) -le 1) "Uneven time columns at scale $Scale"
+    foreach ($label in $card.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Visible -and $_.Top -gt $day.Bottom }) {
+        Assert ($label.Left -eq $pad -and $label.Right -eq $field.Right) "Misaligned Switching hint at scale $Scale"
+        if ($label -ne $Editor.LocationStatus) { $hint=$label }
+    }
+    $last=if ($Editor.RefreshLocation.Visible) { $Editor.RefreshLocation } else { $hint }
+    Assert ($card.ClientSize.Height-$last.Bottom -eq $field.Top) "Uneven vertical Switching margins in $($Editor.SwitchingMode) at scale $Scale"
+    if ($hint.PreferredWidth -le $hint.Width) {
+        Assert ($hint.Height -eq $hint.Font.Height) "Single-line Switching hint reserves extra space at scale $Scale"
+    } else {
+        Assert ($hint.Height -gt $hint.Font.Height) "Wrapped Switching hint is clipped at scale $Scale"
+    }
+    if ($Editor.RefreshLocation.Visible) {
+        Assert ($hint.Bottom -lt $Editor.LocationStatus.Top -and $Editor.LocationStatus.Bottom -lt $last.Top) "Overlapping location details at scale $Scale"
+        Assert ($Editor.RefreshLocation.Left -eq $day.Left -and $Editor.RefreshLocation.Width -eq $day.Width -and $Editor.LocationSettings.Left -eq $night.Left -and $Editor.LocationSettings.Width -eq $night.Width) "Misaligned location buttons at scale $Scale"
+    }
+    if ($Editor.TopLevel -and $Editor.NightLightSettings.Visible) {
+        Assert ($Editor.Calibrate.Right -lt $Editor.NightLightSettings.Left -and $Editor.NightLightSettings.Right -eq $card.Width) "Misaligned shortcut pair at scale $Scale"
+    } else {
+        Assert ($Editor.Calibrate.Width -eq $card.Width -and $Editor.HdrSettings.Width -eq $card.Width) "Shortcuts must span the card width at scale $Scale"
+    }
+    foreach ($slider in $Editor.DaySlider,$Editor.NightSlider) {
+        if (!$slider.Visible) { continue }
+        $period=$slider.Parent
+        $number=$period.Controls | Where-Object Text -Like '*%'
+        Assert ($number.Left -eq $period.ClientSize.Width-$number.Right -and $slider.Left -eq $period.ClientSize.Width-$slider.Right) "Uneven margins in $($slider.AccessibleName) at scale $Scale"
+    }
+}
 Assert ([Runtime.InteropServices.Marshal]::SizeOf([type][LocalHdrMenu.Header]) -eq 20) 'Unexpected native header size'
 Assert ([Runtime.InteropServices.Marshal]::SizeOf([type][LocalHdrMenu.SdrLevel]) -eq 24) 'Unexpected white-level query size'
 Assert ([Runtime.InteropServices.Marshal]::SizeOf([type][LocalHdrMenu.SetSdrLevel]) -eq 28) 'Unexpected white-level write size'
@@ -94,6 +140,7 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         $form.Show()
         [Windows.Forms.Application]::DoEvents()
         Check-PanelBounds $form $scale
+        Check-BrightnessLayout $form $scale
         Assert ($form.Footer.Dock -eq 'Bottom' -and $form.Footer.Controls.Count -eq 1 -and $form.Footer.Controls[0].Text -eq 'Close') 'The brightness footer should contain only Close'
         # Windows can cap the scaled form height to the monitor height.
         if ($form.ClientSize.Height -ge [Math]::Floor(906*$scale)) {
@@ -110,15 +157,15 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         Assert (-not $form.NightLightSettings.Visible) 'Manual mode must hide Night Light settings'
         $form.LoadSettings(2033,3500,'NightLight',480,1080,$false)
         Assert $form.NightLightSettings.Visible 'Loading Night Light mode must show its settings button'
+        Check-BrightnessLayout $form $scale
         Assert ($form.DayLevel -eq 2033 -and $form.NightLevel -eq 3500) 'Loading settings must retain precise levels'
         Assert ($form.SwitchingMode -eq 'NightLight' -and $form.DaySlider.Enabled -and -not $form.Slider.Enabled -and $form.DaySlider.Visible -and -not $form.Slider.Visible) 'Scheduled UI availability is incorrect'
         Assert ($form.Calibrate.Text -match 'Calibration' -and $form.NightLightSettings.Text -match 'Night Light') 'Settings shortcuts missing'
         $form.RefreshAvailability($true,$true,'Waiting for display change...')
         Assert (-not $form.DaySlider.Enabled -and -not $form.Switching.Enabled -and -not $form.Enforce.Enabled) 'Busy panel still allows edits'
-        $form.RefreshAvailability($true,$true,'Waiting for display change...',$true)
-        Assert ($form.Status.Text -ceq (([string][char]0x2193)+' Saving'+[char]0x2026)) "Missing saving arrow at scale $scale"
+        Assert ($form.Status.Text -ceq 'Waiting for display change...') "Missing availability text at scale $scale"
         $size=[Windows.Forms.TextRenderer]::MeasureText($form.Status.Text,$form.Status.Font)
-        Assert ($form.Status.Width -ge $size.Width -and $form.Status.Height -ge $size.Height) "Saving status clipped at scale $scale"
+        Assert ($form.Status.Width -ge $size.Width -and $form.Status.Height -ge $size.Height) "Availability text clipped at scale $scale"
         $form.RefreshAvailability($true,$false,'Current Windows level: 30%. Changes save automatically.')
         $form.Runtime.Text='Saved mode: Day | Windows Night Light'
         if ($OutputDirectory) {
@@ -142,6 +189,7 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         $form.RefreshLocationStatus()
         [Windows.Forms.Application]::DoEvents()
         Check-PanelBounds $form $scale
+        Check-BrightnessLayout $form $scale
         Assert ($form.SwitchingMode -eq 'SunriseSunset' -and $form.LocationSettings.Visible -and $form.RefreshLocation.Visible) 'Location mode controls missing'
         Assert ($form.LocationStatus.Text -match 'sunrise.*sunset' -and $form.DayStart.Enabled) 'Solar preview or editable fallback missing'
         if ($OutputDirectory) {
@@ -157,7 +205,7 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
 
     $settings=[LocalHdrMenu.SettingsForm]::new()
     try {
-        $display=[LocalHdrMenu.MonitorBrightness]@{Name='Example HDR monitor'; DisplayId='QQ=='; Level=6000; CurrentLevel=6000}
+        $display=[LocalHdrMenu.MonitorBrightness]@{Name='Example HDR monitor'; DisplayId='QQ=='; Level=6000; CurrentLevel=6000; DayStart=480; NightStart=1080}
         $settings.SetDisplays(@($display))
         $settings.Scale([Drawing.SizeF]::new($scale,$scale))
         $settings.ShowInTaskbar=$false
@@ -214,11 +262,17 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
             $title=$header.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -eq $page.Text }
             $caption=$header.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Tag -eq 'muted' } | Sort-Object Top | Select-Object -First 1
             Assert ($title -and $caption) "Missing title or description on $($page.Text)"
-            Assert ($title.Left -eq 0 -and $caption.Left -eq 0 -and $caption.Width -eq $page.ClientSize.Width) "Inset header on $($page.Text) at scale $scale"
+            $right=$caption.Right
+            if($header -eq $settings.Profiles) {
+                Assert (!$header.AddPresetButton.Visible -and !$header.AddShortcutButton.Visible) "Unexpected Add button on Automation and monitors at scale $scale"
+                Assert ($right -lt $header.AddPresetButton.Left -and $header.AddPresetButton.Bounds -eq $header.AddShortcutButton.Bounds) "Profile actions must share one header position at scale $scale"
+                $right=$header.AddShortcutButton.Right
+            }
+            Assert ($title.Left -eq 0 -and $caption.Left -eq 0 -and $right -eq $page.ClientSize.Width) "Inset header on $($page.Text) at scale $scale"
             $titleBounds=$title.RectangleToScreen($title.ClientRectangle)
             $captionBounds=$caption.RectangleToScreen($caption.ClientRectangle)
             if($i -eq 0) { $firstTitle=$titleBounds; $firstCaption=$captionBounds }
-            Assert ($titleBounds -eq $firstTitle -and $captionBounds -eq $firstCaption) "Header alignment differs on $($page.Text) at scale $scale"
+            Assert ($titleBounds -eq $firstTitle -and $captionBounds.Location -eq $firstCaption.Location -and $captionBounds.Height -eq $firstCaption.Height) "Header alignment differs on $($page.Text) at scale $scale"
             $measured=[Windows.Forms.TextRenderer]::MeasureText($caption.Text,$caption.Font)
             Assert ($measured.Width -le $caption.Width -and $measured.Height -le $caption.Height) "Description is clipped on $($page.Text) at scale $scale"
             $hit=$close.Parent.GetChildAtPoint([Drawing.Point]::new($close.Left+1,$close.Top+1))
@@ -226,9 +280,52 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         }
         $settings.Sections.SelectedIndex=0
         $editor=$settings.Brightness
+        $overlay=$settings.Controls['SaveStatus']
+        $editor.Slider.Value=99
+        $editor.Slider.Value=100
+        $editor.GetType().GetMethod('CommitEdits',[Reflection.BindingFlags]'NonPublic,Instance').Invoke($editor,@())
+        $edit=[LocalHdrMenu.MonitorBrightness]::Capture($editor)
+        $settings.AppliedBrightness($edit)
+        Assert ($overlay.Visible -and $overlay.Text -ceq 'Applied' -and !$overlay.CanSelect) "A temporary change must show a non-focusable Applied overlay at scale $scale"
+        Assert ([Math]::Abs($overlay.Width-148*$scale) -le 1 -and [Math]::Abs($overlay.Height-134*$scale) -le 1) "Save overlay did not scale at $scale"
+        Assert ([Math]::Abs($overlay.Left*2+$overlay.Width-$settings.ClientSize.Width) -le 1 -and [Math]::Abs($overlay.Top*2+$overlay.Height-$settings.ClientSize.Height) -le 1) "Overlay not centered at scale $scale"
+        if ($scale -eq 1) {
+            $wait=[Diagnostics.Stopwatch]::StartNew()
+            $fadedIn=$solid=$fadedOut=$false
+            while ($overlay.Visible -and $wait.ElapsedMilliseconds -lt 3000) {
+                $alpha=[OverlayProbe]::Opacity($overlay.Handle)
+                if ($alpha -eq 255) { $solid=$true }
+                elseif ($alpha -gt 0) {
+                    if ($solid) { $fadedOut=$true } else { $fadedIn=$true }
+                }
+                [Windows.Forms.Application]::DoEvents()
+                [Threading.Thread]::Sleep(15)
+            }
+            Assert (!$overlay.Visible -and $solid) 'Save overlay never reached full opacity or failed to dismiss'
+            if ([Windows.Forms.SystemInformation]::IsMenuFadeEnabled -and ![Windows.Forms.SystemInformation]::HighContrast) {
+                Assert ($fadedIn -and $fadedOut) 'Save overlay must fade in and out'
+            } else {
+                Assert (!$fadedIn -and !$fadedOut) 'Disabled animations must skip both fades'
+            }
+        }
+        $settings.Sections.SelectedIndex=1
+        $settings.Sections.SelectedIndex=0
+        $settings.AppliedBrightness($edit)
+        Assert (!$overlay.Visible) 'A late acknowledgement reappeared after switching tabs'
         Assert ($settings.DisplayPicker.Right -eq $settings.DisplayPicker.Parent.ClientSize.Width -and $editor.HdrSettings.Parent.Right -eq $editor.Body.ClientSize.Width) "Brightness controls must reach the right edge at scale $scale"
+        $picker=$settings.DisplayPicker
+        $label=$picker.Parent.Controls | Where-Object Text -eq 'Display'
+        $shortWidth=$picker.Width
+        $other=[LocalHdrMenu.MonitorBrightness]@{Name='W'*80; DisplayId='Qg=='}
+        $settings.SetDisplays(@($display,$other))
+        Assert ($picker.Width -gt $shortWidth -and $picker.Width -le 340*$scale -and $picker.SelectedIndex -eq 0) "Long display name should expand the picker within the header at scale $scale"
+        Assert ($label.Right -eq $picker.Left -and $picker.Right -eq $picker.Parent.ClientSize.Width) "Display label or picker misaligned at scale $scale"
+        $settings.SetDisplays(@($display))
+        Assert ($picker.Width -le $shortWidth -and $label.Right -eq $picker.Left) "Display picker stayed wide after removing a display at scale $scale"
+        $switchWidth=$editor.Switching.Width
         foreach ($mode in @('Custom schedule','Follow Windows Night Light','Sunrise & sunset (location)','Follow Windows Night Light','Manual')) {
             $editor.Switching.SelectedItem=$mode
+            Check-BrightnessLayout $editor $scale
             Assert ($editor.HdrSettings.Visible -and $editor.HdrSettings.Enabled -and $editor.HdrSettings.Text -eq 'Windows HDR settings') "Windows HDR settings missing in $mode"
             Assert ($editor.HdrSettings.Left -eq $editor.Calibrate.Left -and $editor.HdrSettings.Top -ge $editor.Calibrate.Bottom -and $editor.HdrSettings.Parent.GetRow($editor.HdrSettings) -eq 1+$editor.Calibrate.Parent.GetRow($editor.Calibrate)) 'Windows HDR settings must sit directly below Calibration'
             Assert ($editor.NightLightSettings.Visible -eq ($mode -eq 'Follow Windows Night Light')) "Unexpected Night Light settings visibility in $mode"
@@ -274,10 +371,13 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         $editor.Switching.SelectedItem='Sunrise & sunset (location)'
         $settings.Height=100
         [Windows.Forms.Application]::DoEvents()
+        Check-BrightnessLayout $editor $scale
         Assert ($settings.Height -eq $area.Height -or -not $editor.Body.VerticalScroll.Visible) 'The expanded brightness controls should fit at minimum height'
         $settings.Width=$width+80
         [Windows.Forms.Application]::DoEvents()
+        Check-BrightnessLayout $editor $scale
         Assert ($settings.Width -gt $width -and $settings.Sections.Width -eq $content.DisplayRectangle.Width) 'Settings pages should expand when widened'
+        Assert ($editor.Switching.Width -eq $switchWidth) "Switching dropdown stretched with the window at scale $scale"
         $expandedMinimum=$settings.MinimumSize
         $expandedBounds=$settings.Bounds
         foreach($tab in @(2,1,0)) {
@@ -378,7 +478,10 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
                     Assert ($editor.Slider.Parent.ClientRectangle.Contains($editor.Slider.Bounds)) "Main slider clipped in $mode (HDR off=$off, scale=$scale)"
                     $strip=$editor.Slider.Parent
                     $readout=$editor.Runtime.Parent.Parent
-                    Assert ($strip.Height -eq $editor.Slider.Height -and $strip.Width -eq $readout.Width -and $strip.Controls.Count -eq 1) "Expected one compact, full-width slider under the percentage in $mode"
+                    $steps=@($strip.Controls | Where-Object {$_ -is [LocalHdrMenu.DialogButton]} | Sort-Object Left)
+                    Assert ($strip.Height -eq $editor.Slider.Height -and $strip.Width -eq $readout.Width -and $steps.Count -eq 2) "Expected a compact slider with two step buttons in $mode"
+                    Assert ($steps[0].Right -le $editor.Slider.Left -and $steps[1].Left -ge $editor.Slider.Right) "Step buttons cover the track in $mode"
+                    Assert ($steps[0].Enabled -eq $editor.Slider.Enabled -and $steps[1].Enabled -eq $editor.Slider.Enabled) "Step buttons out of sync in $mode"
                     Assert ($editor.Slider.RectangleToScreen($editor.Slider.ClientRectangle) -eq $manualTrack) "The shared slider moved or resized in $mode (HDR off=$off, scale=$scale)"
                     Check-PanelBounds $editor.Slider.Parent $scale
                 }
@@ -389,6 +492,16 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
                 Assert ($editor.DaySlider.Visible -eq $scheduled -and $editor.NightSlider.Visible -eq $scheduled -and $editor.DaySlider.Value -eq 62 -and $editor.NightSlider.Value -eq 24) "Day or Night controls changed in $mode (HDR off=$off)"
                 Assert ($editor.NightLightSettings.Visible -eq ($mode -eq 'Follow Windows Night Light') -and $editor.LocationSettings.Visible -eq ($mode -eq 'Sunrise & sunset (location)')) "Wrong settings shortcut in $mode (HDR off=$off)"
                 Assert ($editor.Status.Text -ne $editor.Runtime.Text) "Duplicate status in $mode (HDR off=$off)"
+            }
+        }
+        if($scale -eq 2) {
+            $editor.Dock='None'
+            $editor.Width=1024
+            $editor.Font=[Drawing.Font]::new('Segoe UI',20)
+            [Windows.Forms.Application]::DoEvents()
+            foreach($check in $editor.Restore,$editor.Enforce) {
+                $label=[Windows.Forms.TextRenderer]::MeasureText($check.Text,$check.Font)
+                Assert ($check.Width -ge $label.Width+64) "Clipped restore checkbox at 200%: $($check.Text)"
             }
         }
         $settings.SetDisplays(@())

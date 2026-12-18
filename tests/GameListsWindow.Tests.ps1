@@ -13,11 +13,12 @@ public static class GameWindowProbe {
     static extern bool PostMessage(IntPtr handle,int message,IntPtr wParam,IntPtr lParam);
     public static readonly ManualResetEvent Ready=new ManualResetEvent(false),Closed=new ManualResetEvent(false),Clicked=new ManualResetEvent(false);
     public static int Pulses,Command,DefaultsCount;
-    public static string UiError="";
-    public static SettingsWindow Create() {
+    public static string UiError="",InitialDisplay;
+    public static SettingsWindow Create(int tab) {
         Ready.Reset(); Closed.Reset(); Clicked.Reset(); Pulses=0; Command=0;
         return new SettingsWindow(delegate {
-            var window=new SettingsForm(null); var form=window.Games; window.Sections.SelectedIndex=1; window.ShowInTaskbar=false; window.StartPosition=FormStartPosition.Manual; window.Location=new System.Drawing.Point(-30000,-30000);
+            var window=new SettingsForm(null); var form=window.Games; window.Sections.SelectedIndex=tab; window.ShowInTaskbar=false; window.StartPosition=FormStartPosition.Manual; window.Location=new System.Drawing.Point(-30000,-30000);
+            window.Load+=delegate { InitialDisplay=window.ActiveBrightnessId; };
             DialogTabs tabs=null; foreach(Control c in form.Controls) if(c is DialogTabs) tabs=(DialogTabs)c;
             ListView defaults=null,custom=null;
             foreach(Control c in tabs.TabPages[1].Controls) if(c is ListView) defaults=(ListView)c;
@@ -25,7 +26,9 @@ public static class GameWindowProbe {
             var timer=new System.Windows.Forms.Timer {Interval=15};
             timer.Tick+=delegate {
                 try {
-                Interlocked.Increment(ref Pulses); DefaultsCount=defaults.Items.Count;
+                // The production Shown handler sets the window handle and loads rows after ours.
+                if(Interlocked.Increment(ref Pulses)==1) Ready.Set();
+                DefaultsCount=defaults.Items.Count;
                 int command=Interlocked.Exchange(ref Command,0);
                 if(command==1) tabs.SelectedIndex=(tabs.SelectedIndex+1)%3;
                 if(command==2) {
@@ -44,7 +47,7 @@ public static class GameWindowProbe {
                 }
                 } catch(Exception error) {UiError=error.ToString();Clicked.Set();}
             };
-            window.Shown+=delegate {timer.Start(); Ready.Set();};
+            window.Shown+=delegate {timer.Start();};
             window.Disposed+=delegate {timer.Dispose(); Closed.Set();};
             return window;
         });
@@ -52,6 +55,7 @@ public static class GameWindowProbe {
     public static string Inspect(IntPtr handle,string action) {
         var window=(SettingsForm)Control.FromHandle(handle);
         return (string)window.Invoke(new Func<string>(delegate {
+            if(action=="add game") { window.Games.AddGameButton.PerformClick(); return ""; }
             if(action.StartsWith("list handle ")) {
                 DialogTabs tabs=null;
                 foreach(Control c in window.Games.Controls) if(c is DialogTabs) tabs=(DialogTabs)c;
@@ -64,6 +68,7 @@ public static class GameWindowProbe {
                     throw new Exception("Auto-switching notice overlaps settings");
                 return window.AutomaticOffNotice.Visible.ToString();
             }
+            if(action=="can enable automatic") return window.EnableAutomatic.Enabled.ToString();
             if(action=="enable automatic") {
                 if(!window.EnableAutomatic.Visible || !window.EnableAutomatic.Enabled)
                     throw new Exception("Enable auto-switching button unavailable");
@@ -95,16 +100,27 @@ public static class GameWindowProbe {
                     if((c is Label || c is DialogTabs) && !c.Enabled)
                         throw new Exception("Profile headings and tab navigation must be enabled on first paint");
                 if(!window.Profiles.DataLoaded && (window.Profiles.ExitPolicy.Enabled || window.Profiles.Monitors.Enabled ||
-                    window.Profiles.NewPreset.Enabled || window.Profiles.CopyDiagnosticsButton.Enabled))
+                    window.Profiles.AddPresetButton.Enabled || window.Profiles.AddShortcutButton.Enabled || window.Profiles.CopyDiagnosticsButton.Enabled))
                     throw new Exception("Profile edits became available before settings loaded");
             }
-            if(action=="game save status") return window.GameSaveStatus.Text;
-            if(action=="profile save status") return window.ProfileSaveStatus.Text;
-            if(action=="brightness save status") return window.Brightness.Status.Text;
-            if(action.EndsWith(" saving image")) {
-                Label label=action=="game saving image" ? window.GameSaveStatus :
-                    action=="profile saving image" ? window.ProfileSaveStatus : window.Brightness.Status;
-                if(!label.Visible || label.Text!="\u2193 Saving\u2026") return "";
+            if(action=="update community") { window.Games.UpdateCommunityButton.PerformClick(); return ""; }
+            if(action=="save status") {
+                var overlay=window.SaveStatus;
+                if(overlay.Visible!=(overlay.Text!="") || overlay.CanSelect)
+                    throw new Exception("Unexpected save overlay visibility or focus");
+                return overlay.Text;
+            }
+            if(action=="community update status") {
+                var status=window.Games.CommunityUpdateStatus;
+                if(!status.Visible || status.PreferredWidth>status.Width) throw new Exception("Community confirmation is missing or clipped");
+                return status.Text;
+            }
+            if(action=="saving image") {
+                var label=window.SaveStatus;
+                if(!label.Visible || label.Text!="Saving\u2026") return "";
+                if(label.Parent!=window || window.Controls.GetChildIndex(label)!=0 || label.AccessibleName!=label.Text ||
+                    Math.Abs(label.Left*2+label.Width-window.ClientSize.Width)>1 || Math.Abs(label.Top*2+label.Height-window.ClientSize.Height)>1)
+                    throw new Exception("Expected one accessible overlay centered in front of the settings pages");
                 using(var bitmap=new System.Drawing.Bitmap(label.Width,label.Height)) {
                     label.DrawToBitmap(bitmap,label.ClientRectangle);
                     int hash=0;
@@ -165,26 +181,30 @@ function Assert($Condition,$Message){if(-not $Condition){throw $Message}}
 function Pump($Milliseconds){$watch=[Diagnostics.Stopwatch]::StartNew();while($watch.ElapsedMilliseconds -lt $Milliseconds){[Windows.Forms.Application]::DoEvents();Start-Sleep -Milliseconds 5}}
 function Wait-Checkmark($Handle,$Tab) {
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    $saved=([string][char]0x2713)+' Saved'
-    while ([GameWindowProbe]::Inspect($Handle,"$Tab save status") -cne $saved -and $watch.ElapsedMilliseconds -lt 3000) { Pump 25 }
-    Assert ([GameWindowProbe]::Inspect($Handle,"$Tab save status") -ceq $saved) "Missing $Tab save confirmation"
+    while ([GameWindowProbe]::Inspect($Handle,'save status') -cne 'Saved' -and $watch.ElapsedMilliseconds -lt 3000) { Pump 25 }
+    Assert ([GameWindowProbe]::Inspect($Handle,'save status') -ceq 'Saved') "Missing $Tab save confirmation"
 }
 function Check-StaticSavingIcon($Handle,$Tab) {
+    # Hold tray dispatch while the settings STA keeps painting the delayed overlay.
     $watch=[Diagnostics.Stopwatch]::StartNew()
+    Assert ([GameWindowProbe]::Inspect($Handle,'save status') -eq '') "Unexpected immediate overlay on $Tab"
     do {
-        $first=[GameWindowProbe]::Inspect($Handle,"$Tab saving image")
+        $first=[GameWindowProbe]::Inspect($Handle,'saving image')
         if ($first) { break }
-        Pump 25
+        [Threading.Thread]::Sleep(25)
     } while ($watch.ElapsedMilliseconds -lt 2000)
-    Assert $first "Missing saving arrow on $Tab"
-    Pump 150
-    Assert ([GameWindowProbe]::Inspect($Handle,"$Tab saving image") -ceq $first) "Saving icon changed during the $Tab save"
+    Assert $first "Missing delayed saving clock on $Tab"
+    [Threading.Thread]::Sleep(150)
+    Assert ([GameWindowProbe]::Inspect($Handle,'saving image') -ceq $first) "Saving icon changed during the $Tab save"
 }
-$window=[GameWindowProbe]::Create()
+$window=[GameWindowProbe]::Create(1)
+$script:adds=0
+$window.AddGameButton.add_Click({$script:adds++})
 $script:launches=0;$script:selected='';$script:actionThread=0
 $window.LaunchButton.add_Click({$script:launches++;$script:selected=$window.SelectedExecutable;$script:actionThread=[Threading.Thread]::CurrentThread.ManagedThreadId})
 $changes=New-Object 'Collections.Generic.List[string]'
 $toggleConfirmations=New-Object 'Collections.Generic.List[Action]'
+$window.UpdateCommunityButton.add_Click({$script:updateConfirmation=$window.SaveConfirmation})
 $window.add_EnableRequested({param($exe,$enabled) $changes.Add("${exe}=$enabled"); $toggleConfirmations.Add($window.SaveConfirmation)})
 try {
     $window.ClearRows()
@@ -194,8 +214,6 @@ try {
     $window.AddRow('Custom','Custom.exe','Watching',''); $window.FinishRows()
     $window.Show()
     Assert ([GameWindowProbe]::Ready.WaitOne(3000)) 'Game lists did not open'
-    for($i=0;$i -lt 6;$i++){[GameWindowProbe]::Command=1;[Threading.Thread]::Sleep(100)}
-    Assert ([GameWindowProbe]::Pulses -ge 10 -and [GameWindowProbe]::DefaultsCount -eq 800) 'Virtual lists stalled while the tray thread was blocked'
     # Inspect from a separate process while the production settings STA runs its own message loop.
     foreach($tab in 0..2) {
         $listHandle=[long][GameWindowProbe]::Inspect($window.Handle,"list handle $tab")
@@ -217,7 +235,14 @@ try {
             if(-not (Wait-Job $job -Timeout 12)) { throw "Timed out inspecting games on tab $tab" }
             Receive-Job $job -ErrorAction Stop
         } finally { Remove-Job $job -Force }
+        [void][GameWindowProbe]::Inspect($window.Handle,'add game')
+        Pump 200
+        Assert ($script:adds -eq [int]($tab -eq 2)) 'Only Custom should dispatch an Add game request to the tray'
     }
+    # Measure responsiveness once each tab has created its native list. GameListsUi times first use.
+    $before=[GameWindowProbe]::Pulses
+    for($i=0;$i -lt 6;$i++){[GameWindowProbe]::Command=1;[Threading.Thread]::Sleep(100)}
+    Assert ([GameWindowProbe]::Pulses-$before -ge 10 -and [GameWindowProbe]::DefaultsCount -eq 800) 'Virtual lists stalled while the tray thread was blocked'
     [GameWindowProbe]::Command=2
     Assert ([GameWindowProbe]::Clicked.WaitOne(2000)) 'Launch click did not reach the window'
     Assert ([GameWindowProbe]::UiError -eq '') ('Window test failed: '+[GameWindowProbe]::UiError)
@@ -231,10 +256,14 @@ try {
     Pump 250
     Assert (($changes -join ',') -eq 'Custom.exe=False,Custom.exe=True') 'Rapid toggles lost their click-time game or desired state'
     $toggleConfirmations[0].Invoke(); Pump 90
-    Assert ([GameWindowProbe]::Inspect($window.Handle,'game save status') -eq '') 'An older toggle confirmed a newer edit'
+    Assert ([GameWindowProbe]::Inspect($window.Handle,'save status') -eq '') 'An older toggle confirmed a newer edit'
     $toggleConfirmations[1].Invoke(); Pump 90
     Wait-Checkmark $window.Handle 'game'
-    Assert ([GameWindowProbe]::Inspect($window.Handle,'game save status') -ceq (([string][char]0x2713)+' Saved')) 'Latest game toggle did not show Saved'
+    [void][GameWindowProbe]::Inspect($window.Handle,'update community'); Pump 150
+    Assert ([GameWindowProbe]::Inspect($window.Handle,'save status') -eq '') 'Starting a list update must clear the previous confirmation'
+    $script:updateConfirmation.Invoke(); Pump 100
+    Assert ([GameWindowProbe]::Inspect($window.Handle,'community update status') -ceq (([string][char]0x2713)+' Community list updated')) 'List updates must show an immediate check mark in the footer'
+    Assert ([GameWindowProbe]::Inspect($window.Handle,'save status') -eq '') 'List updates must not also show an overlay'
     $window.ClearRows();$window.AddRow('Installed','Replacement.exe','Watching','');$window.FinishRows()
     $deadline=[Diagnostics.Stopwatch]::StartNew()
     while([GameWindowProbe]::DefaultsCount -ne 1 -and $deadline.ElapsedMilliseconds -lt 2000) { [Threading.Thread]::Sleep(10) }
@@ -244,9 +273,11 @@ try {
     Assert ([GameWindowProbe]::Closed.WaitOne(2000)) 'Tray shutdown failed to close the window independently'
     Assert ($window.IsDisposed) 'Disposed window still appears open'
 } finally {$window.Dispose()}
-$window=[GameWindowProbe]::Create()
+$window=[GameWindowProbe]::Create(0)
 try {
-    $window.Show();Assert ([GameWindowProbe]::Ready.WaitOne(2000)) 'Empty window did not open'
+    $window.SetDisplays(@([LocalHdrMenu.MonitorBrightness]@{Name='External monitor'; DisplayId='QQ=='; Level=3500; HdrOff=$true}))
+    $window.Show();Assert ([GameWindowProbe]::Ready.WaitOne(2000)) 'Brightness window did not open'
+    Assert ([GameWindowProbe]::InitialDisplay -eq 'QQ==') 'The brightness controls must be ready before Settings becomes visible'
     [GameWindowProbe]::Command=3;Assert ([GameWindowProbe]::Closed.WaitOne(2000)) 'Close button failed'
     Pump 150;Assert ($window.IsDisposed) 'User-closed window cannot be reopened'
 } finally {$window.Dispose()}
@@ -312,8 +343,7 @@ try {
     Assert ([GameWindowProbe]::Inspect($handle,'edit brightness') -eq '0|False|QQ==|4400') 'Wrong initial brightness monitor'
     [void][GameWindowProbe]::Inspect($handle,'open profiles')
     Pump 220
-    $savedText=([string][char]0x2713)+' Saved'
-    Assert ([GameWindowProbe]::Inspect($handle,'profile save status') -eq '') 'Loading settings showed a save confirmation'
+    Assert ([GameWindowProbe]::Inspect($handle,'save status') -eq '') 'Loading settings showed a save confirmation'
     Assert ([GameWindowProbe]::Inspect($handle,'auto notice') -eq 'False') 'The profiles tab must not show the game detection notice'
     Assert ($script:target -eq 'QQ==' -and $script:level -eq 4400) 'Leaving the tab must flush the pending brightness edit'
     Assert ([GameWindowProbe]::Inspect($handle,'read') -eq '2|True|QQ==|4400' -and !$script:profileWrites) ('Loading Profiles must not write settings: '+$script:failure)
@@ -322,7 +352,6 @@ try {
     Check-StaticSavingIcon $handle 'profile'
     Wait-Checkmark $handle 'profile'
     Assert ($script:profileWrites -eq 1 -and $script:config.ExitPolicy -eq 'Restore') ('Exit policy did not autosave: '+$script:failure)
-    Assert ([GameWindowProbe]::Inspect($handle,'profile save status') -ceq $savedText) 'Saving an exit policy did not confirm on Profiles'
     [void][GameWindowProbe]::Inspect($handle,'cancel alias'); Pump 160
     Assert ($script:profileWrites -eq 1) 'Canceling an alias edit must not autosave'
     [void][GameWindowProbe]::Inspect($handle,'edit alias')
@@ -335,12 +364,13 @@ try {
     [void][GameWindowProbe]::Inspect($handle,'open games')
     Pump 160
     Assert ($script:profileWrites -eq 4 -and $script:config.Monitors[0].Alias -eq 'Gaming') ('Leaving Profiles did not save the alias: '+$script:failure)
-    Wait-Checkmark $handle 'profile'
-    Assert ([GameWindowProbe]::Inspect($handle,'game save status') -eq '' -and [GameWindowProbe]::Inspect($handle,'profile save status') -ceq $savedText) 'An alias acknowledgement appeared on the wrong tab'
+    Assert ([GameWindowProbe]::Inspect($handle,'save status') -eq '') 'An alias acknowledgement appeared on the wrong tab'
     Assert ([GameWindowProbe]::Inspect($handle,'read community') -eq 'True') 'Game lists did not load the enabled preference'
     Assert ([GameWindowProbe]::Inspect($handle,'auto notice') -eq 'True') 'Game lists must show the notice while detection is off'
     $script:rejectSave=$true
-    [void][GameWindowProbe]::Inspect($handle,'enable automatic'); Pump 250
+    [void][GameWindowProbe]::Inspect($handle,'enable automatic')
+    $watch.Restart()
+    do { Pump 30 } until ([GameWindowProbe]::Inspect($handle,'can enable automatic') -eq 'True' -or $watch.ElapsedMilliseconds -ge 2000)
     Assert ($script:notification -and [GameWindowProbe]::Inspect($handle,'auto notice') -eq 'True') 'A failed enable should report the error and keep the notice'
     $script:rejectSave=$false
     $reads=$script:listReads
@@ -354,11 +384,10 @@ try {
     Check-StaticSavingIcon $handle 'game'
     Wait-Checkmark $handle 'game'
     Assert (-not $script:communityEnabled -and $script:listReads -gt $reads) 'Changing the checkbox must save and refresh game statuses'
-    Assert ([GameWindowProbe]::Inspect($handle,'game save status') -ceq $savedText) 'Successful community preference save did not show the checkmark'
     $script:rejectSave=$true
     [void][GameWindowProbe]::Inspect($handle,'toggle community'); Pump 180
     Assert ($script:failure -eq 'Preference save failed' -and [GameWindowProbe]::Inspect($handle,'read community') -eq 'False') 'A failed save must restore the checkbox and report the error'
-    Assert ([GameWindowProbe]::Inspect($handle,'game save status') -eq '') 'A rejected save left a checkmark'
+    Assert ([GameWindowProbe]::Inspect($handle,'save status') -eq '') 'A rejected save left a checkmark'
     $script:failure=$null; $script:rejectSave=$false
     $script:hdrTray.AppSettings.PerformClick()
     Assert ($script:hdrTray.SettingsWindow.Handle -eq $handle -and [GameWindowProbe]::Inspect($handle,'read').StartsWith('1|')) 'Reopening settings lost its active tab or opened a second window'
@@ -368,9 +397,7 @@ try {
     Pump 550
     Assert ($script:brightnessWrites -eq 2 -and $script:target -eq 'Qg==' -and $script:level -eq 4400) ('Brightness autosave used the wrong target, level or write count: '+$script:failure)
     [void][GameWindowProbe]::Inspect($handle,'invalid schedule'); Pump 550
-    $watch.Restart()
-    while ([GameWindowProbe]::Inspect($handle,'profile save status') -and $watch.ElapsedMilliseconds -lt 2500) { Pump 40 }
-    Assert ([GameWindowProbe]::Inspect($handle,'profile save status') -eq '') 'Profile confirmation did not expire'
+    Assert ([GameWindowProbe]::Inspect($handle,'save status') -eq '') 'Invalid times left a save overlay'
     Assert ($script:brightnessWrites -eq 2) 'Invalid times must not autosave'
     [void][GameWindowProbe]::Inspect($handle,'change schedule'); Pump 550
     Assert ($script:brightnessWrites -eq 3 -and $script:level -eq 4650 -and $script:savedBrightness.NightLevel -eq 2350 -and $script:savedBrightness.DayStart -eq 450 -and $script:savedBrightness.Restore -and $script:savedBrightness.Enforce) 'Schedule or restoration options did not autosave'

@@ -85,7 +85,7 @@ public static class DropdownProbe {
             return true;
         }
     }
-    public static bool ErasesDark(IntPtr window,Color surface) {
+    public static bool EraseLeavesColor(IntPtr window,Color expected) {
         using(var bitmap=new Bitmap(24,24)) {
             using(var graphics=Graphics.FromImage(bitmap)) {
                 graphics.Clear(Color.White);
@@ -93,7 +93,7 @@ public static class DropdownProbe {
                 try { SendMessage(Popup(window),0x14,dc,IntPtr.Zero); }
                 finally { graphics.ReleaseHdc(dc); }
             }
-            return bitmap.GetPixel(0,0).ToArgb()==surface.ToArgb() && bitmap.GetPixel(23,23).ToArgb()==surface.ToArgb();
+            return bitmap.GetPixel(0,0).ToArgb()==expected.ToArgb() && bitmap.GetPixel(23,23).ToArgb()==expected.ToArgb();
         }
     }
     public static void PointAt(IntPtr window,int row,int height,bool click) {
@@ -169,7 +169,7 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         $form.Show(); [Windows.Forms.Application]::DoEvents()
         if(-not [Windows.Forms.SystemInformation]::HighContrast) {
             Assert ([DropdownProbe]::HasDarkFrame($form.Action.Handle)) 'Native light frame remains before the first dropdown opening'
-            Assert ([DropdownProbe]::ErasesDark($form.Action.Handle,[LocalHdrMenu.DialogTheme]::Surface)) 'Animation buffer erases to a light background'
+            Assert ([DropdownProbe]::EraseLeavesColor($form.Action.Handle,[LocalHdrMenu.DialogTheme]::Surface)) 'Animation buffer erases to a light background'
         }
         $form.Action.Focus() | Out-Null
         [DropdownProbe]::Key($form.Action.Handle,40)
@@ -178,6 +178,7 @@ foreach($scale in @(1.0,1.25,1.5,2.0)) {
         Assert $form.Action.DroppedDown 'Dropdown did not open'
         if(-not [Windows.Forms.SystemInformation]::HighContrast) {
             Assert ([DropdownProbe]::HasDarkFrame($form.Action.Handle)) 'Opening restored the native light frame'
+            Assert ([DropdownProbe]::EraseLeavesColor($form.Action.Handle,[Drawing.Color]::White)) 'A visible dropdown erased its rows before repainting'
             Assert ([DropdownProbe]::HasRoundedCorners($form.Action.Handle)) "Popup corners are square at scale $scale"
         }
         $path=if($OutputDirectory) { Join-Path $OutputDirectory ('dropdown-'+[int]($scale*100)+'.png') }

@@ -130,7 +130,8 @@ try {
     & $script:realUpdateCheck -Automatic
     Assert ($null -eq $script:hdrTray.UpdateCheck -and [Microsoft.Win32.Registry]::GetValue($script:hdrUpdateSettingsKey,'AutoCheckUpdates',1) -eq 0) 'Disabling must cancel future checks and persist'
     $script:hdrTray.AutomaticUpdateCheck=$false
-    Assert ($about.Controls.Find('GitHubLink',$true).Count -eq 1 -and $about.MessageText.Text -notmatch 'github\.com') 'About should link to GitHub through the icon'
+    $github=$about.Controls.Find('GitHubLink',$true)
+    Assert ($github.Count -eq 1 -and $github[0].Text -ceq 'View on GitHub' -and $about.MessageText.Text -notmatch 'github\.com') 'About should show a separate View on GitHub link'
     Assert ($about.Controls.Find('VersionLabel',$true)[0].Text -eq 'Version: 1.0.0' -and $about.MessageText.Text -match 'Middle click') 'About should show version and controls'
     foreach ($case in @('current','newer','older','none','preview','offline','invalid')) {
         $tag = switch ($case) { 'current' {'v1.0.0'} 'newer' {'v1.10.0'} 'older' {'v0.9.0'} 'preview' {'v1.1.0-beta'} default {'invalid'} }

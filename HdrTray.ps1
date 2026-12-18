@@ -305,7 +305,7 @@ function Get-HdrBrightnessDisplays($Displays) {
         foreach ($field in @('Restore','DayLevel','NightLevel','Mode','DayStart','NightStart','Enforce')) { $item.$field=$p.$field }
         $item.Busy=$busy
         $item.Saving=$busy -and $script:hdrTray.BrightnessPending.Edit.DisplayId -ceq $d.DisplayId
-        $item.Status=if ($busy) { 'Waiting for the display change to finish...' }
+        $item.Status=if ($busy -and -not $item.Saving) { 'Waiting for the display change to finish...' }
             elseif (-not $d.HdrEnabled) { '' }
             elseif (-not $available) { 'SDR brightness is unavailable on this display or Windows version.' }
             else { 'Current Windows level: {0}%. Changes save automatically.' -f [Math]::Round(($d.SdrWhiteLevel-1000)/50.0,[MidpointRounding]::AwayFromZero) }
@@ -619,31 +619,11 @@ function Complete-HdrCommunityUpdate {
     $script:hdrTray.CheckUpdates.Enabled = $true
     try {
         if ($download.Error) { throw $download.Error }
-        $count = Save-HdrCommunityList $download.Result
+        [void](Save-HdrCommunityList $download.Result)
         Update-HdrGameListsPanel
-        [void](Show-HdrMessage ("Community list updated: $count apps.`nYour custom additions and exclusions are preserved."))
         Confirm-HdrSettingsSave $confirmation
     } catch {
         [void](Show-HdrMessage 'Could not update the community list. Your saved list is unchanged and remains available offline. Check your connection and try again later.')
-    }
-}
-
-function Edit-HdrCustomApps {
-    try {
-        $path = Get-HdrCustomAppsPath
-        if (-not [IO.File]::Exists($path)) {
-            $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-            $writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($true))
-            try {
-                $writer.WriteLine('# One executable name per line; .exe is optional. Save to apply.')
-                $writer.WriteLine('# Example: MyGame.exe')
-                $writer.WriteLine('# Use !MyGame.exe to exclude an entry from the community list.')
-                $writer.WriteLine('# Names are case insensitive. Lines starting with # are comments.')
-            } finally { $writer.Dispose() }
-        }
-        Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\notepad.exe') -ArgumentList ('"{0}"' -f $path) -ErrorAction Stop | Out-Null
-    } catch {
-        Show-HdrNotification 'The custom app list could not be opened.'
     }
 }
 
@@ -775,16 +755,13 @@ function Get-HdrGameListRows {
         foreach ($key in $script:hdrTray.InstalledApps.Keys) { $installed[$key] = $true }
     }
     foreach ($key in $installed.Keys) { if ($lists.Defaults.ContainsKey($key)) { $all[$key] = $true } }
-    foreach ($key in $detected.Keys) { $all[$key] = $true }
-    foreach ($map in @($lists.Custom,$lists.Excluded)) {
-        foreach ($key in $map.Keys) {
-            if (-not $lists.Defaults.ContainsKey($key)) { $all[$key] = $true }
-        }
+    foreach ($map in @($detected,$lists.Custom,$lists.Excluded)) {
+        foreach ($key in $map.Keys) { $all[$key] = $true }
     }
     $automatic = Get-HdrAutomationPreference 'AutomaticHdr'
     foreach ($key in @($all.Keys | Sort-Object)) {
         $section = if ($detected.ContainsKey($key)) { 'Auto-detected' }
-            elseif ($lists.Defaults.ContainsKey($key)) { 'Installed' } else { 'Custom' }
+            elseif ($lists.Defaults.ContainsKey($key) -and $installed.ContainsKey($key)) { 'Installed' } else { 'Custom' }
         $status = if ($lists.Excluded.ContainsKey($key)) { 'Excluded by custom list' }
             elseif (-not $lists.Effective.ContainsKey($key)) {
                 if ($lists.Defaults.ContainsKey($key)) { 'Defaults disabled' } else { 'No longer in defaults' }
@@ -822,24 +799,28 @@ function Set-HdrGameEnabled([string[]]$Executable,[bool]$Enabled) {
     Save-HdrProfiles $profiles
 }
 
+function Remove-HdrCustomFileEntry([string]$Key) {
+    $path=Get-HdrCustomAppsPath
+    try { $custom=[IO.File]::ReadAllText($path) }
+    catch [IO.FileNotFoundException] { return }
+    # Keep comments, blank lines and original line endings on all other entries.
+    $updated=[regex]::Replace($custom,'[^\r\n]+(?:\r\n|\n|\r|$)',{
+        param($line)
+        $value=$line.Value.Trim()
+        if ($value.StartsWith('!')) { $value=$value.Substring(1) }
+        if ((ConvertTo-HdrAppKey $value) -eq $Key) { return '' }
+        return $line.Value
+    })
+    if ($updated -cne $custom) { Write-HdrAtomicText $path $updated }
+}
+
 # Remove the local entries that contributed this row. The downloaded catalog is read-only.
 function Remove-HdrLocalGame([string]$Executable) {
     $key=ConvertTo-HdrAppKey $Executable
     if (-not $key) { throw 'Invalid executable name.' }
     $profiles=Read-HdrProfiles
     $history=Read-HdrDetectedApps
-    $path=Get-HdrCustomAppsPath
-    try { $custom=[IO.File]::ReadAllText($path) }
-    catch [IO.FileNotFoundException] { $custom='' }
-    # Keep comments, blank lines and original line endings on all other entries.
-    $updated=[regex]::Replace($custom,'[^\r\n]+(?:\r\n|\n|\r|$)',{
-        param($line)
-        $value=$line.Value.Trim()
-        if ($value.StartsWith('!')) { $value=$value.Substring(1) }
-        if ((ConvertTo-HdrAppKey $value) -eq $key) { return '' }
-        return $line.Value
-    })
-    if ($updated -cne $custom) { Write-HdrAtomicText $path $updated }
+    Remove-HdrCustomFileEntry $key
     if ($history.ContainsKey($key)) { $history.Remove($key); Write-HdrDetectedApps $history }
     $remaining=@($profiles.Rules | Where-Object { (ConvertTo-HdrAppKey $_.Executable) -ne $key })
     if ($remaining.Count -ne $profiles.Rules.Count) { $profiles.Rules=$remaining; Save-HdrProfiles $profiles }
@@ -910,7 +891,6 @@ function Show-HdrAppSettings {
         $script:hdrTray.SettingsWindow.add_Failed({ param($sender,$eventArgs) [void](Show-HdrMessage $sender.Error.Message) })
         $script:hdrTray.SettingsWindow.RefreshButton.add_Click({ Start-HdrInstalledScan; Update-HdrGameListsPanel })
         $script:hdrTray.SettingsWindow.UpdateCommunityButton.add_Click({ Start-HdrCommunityUpdate })
-        $script:hdrTray.SettingsWindow.EditCustomButton.add_Click({ Edit-HdrCustomApps })
         $script:hdrTray.SettingsWindow.add_RunningGameSelected({
             param($path)
             [void](Show-HdrGameRule ([IO.Path]::GetFileName($path)) $path)

@@ -62,6 +62,9 @@ try {
         CheckUpdates = [pscustomobject]@{Enabled=$true;Text='Check for updates'}
     }
     foreach ($case in @('offline','invalid','success')) {
+        $script:lastMessage = $null
+        $script:confirmed = $false
+        $script:hdrTray.CommunitySaveConfirmation = [Action]{ $script:confirmed = $true }
         $script:hdrTray.CommunityUpdate = [pscustomobject]@{
             Finished=$false; Error=$(if ($case -eq 'offline') {'Network unavailable'} else {$null})
             Result=$(if ($case -eq 'invalid') {'<html>error</html>'} else {$first})
@@ -73,14 +76,14 @@ try {
         Start-HdrAppUpdate '1.1.0'
         Assert ($null -eq $hdrTray.UpdateCheck -and $null -eq $hdrTray.UpdateProcess) 'App updater overlapped a list update'
         Complete-HdrCommunityUpdate
-        Assert ($null -ne $hdrTray.CommunityUpdate) 'Unfinished download was consumed'
+        Assert ($null -ne $hdrTray.CommunityUpdate -and -not $confirmed) 'Unfinished download was consumed'
         $download.Finished = $true
         Complete-HdrCommunityUpdate
         Assert ($null -eq $hdrTray.CommunityUpdate -and $hdrTray.SettingsWindow.UpdateCommunityButton.Enabled -and $hdrTray.CheckUpdates.Enabled -and $hdrTray.SettingsWindow.UpdateCommunityButton.Text -eq 'Update community list') 'Completion did not restore update controls'
         if ($case -eq 'success') {
-            Assert ($lastMessage -match 'updated: 2 apps' -and @(Get-HdrDefaultAppNames) -contains 'firstgame') 'Successful update did not apply'
+            Assert ($confirmed -and $null -eq $lastMessage -and @(Get-HdrDefaultAppNames) -contains 'firstgame') 'Successful update must apply and confirm inline without a dialog'
         } else {
-            Assert ($lastMessage -match 'saved list is unchanged' -and (Get-FileHash (Get-HdrCommunityCachePath)).Hash -eq $cacheHash) 'Failed update lost offline support'
+            Assert (-not $confirmed -and $lastMessage -match 'saved list is unchanged' -and (Get-FileHash (Get-HdrCommunityCachePath)).Hash -eq $cacheHash) 'Failed update must report the error and preserve the offline list'
         }
     }
     Assert ((Get-FileHash (Get-HdrCustomAppsPath)).Hash -eq $customHash) 'Updating modified the custom file'

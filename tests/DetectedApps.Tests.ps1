@@ -49,19 +49,19 @@ try {
     Poll
     Assert ([IO.File]::ReadAllText((Get-HdrDetectedAppsPath)) -ceq $saved) 'Restart reset first detection or duplicated games'
     $rows = @(Get-HdrGameListRows)
-    Assert ((Get-HdrWatchedApps).ContainsKey('absent') -and -not @($rows | Where-Object Executable -eq 'Absent.exe').Count) 'Absent community game should be watched but hidden'
+    Assert ((Get-HdrWatchedApps).ContainsKey('absent') -and ($rows | Where-Object Executable -eq 'Absent.exe').Section -eq 'Custom') 'An explicit entry must stay editable when the community game is not installed'
     $script:hdrTray.InstalledApps.Remove('neverlaunched')
     Assert (-not @(Get-HdrGameListRows | Where-Object Executable -eq 'NeverLaunched.exe').Count) 'An uninstalled community game remained visible'
     $script:hdrTray.InstalledApps['neverlaunched'] = $true
-    Assert ($rows.Count -eq 5) 'Rows must be deduplicated across lists'
+    Assert ($rows.Count -eq 6) 'Rows must be deduplicated across lists'
     Assert (@($rows | Where-Object Section -eq 'Auto-detected').Count -eq 2) 'Detected section missing'
     Assert (($rows | Where-Object Executable -eq 'Excluded.exe').Section -eq 'Installed') 'An excluded community game moved to Custom'
-    Assert (($rows | Where-Object Section -eq 'Custom').Executable -eq 'customonly.exe') 'Custom must contain only the personal game'
+    Assert ((($rows | Where-Object Section -eq 'Custom').Executable -join ',') -eq 'Absent.exe,CustomOnly.exe') 'Custom must contain the remaining personal entries'
     $panel = [LocalHdrMenu.GameListsForm]::new()
     $script:hdrTray.SettingsWindow = $panel
     Update-HdrGameListsPanel
     $tabs = @($panel.Controls | Where-Object { $_ -is [LocalHdrMenu.DialogTabs] })[0]
-    Assert ($tabs.TabPages[0].Text -eq 'Auto-detected (2/2)' -and $tabs.TabPages[1].Text -eq 'Installed (1/2)' -and $tabs.TabPages[2].Text -eq 'Custom (1/1)') 'Window sections/counts differ from saved records'
+    Assert ($tabs.TabPages[0].Text -eq 'Auto-detected (2/2)' -and $tabs.TabPages[1].Text -eq 'Installed (1/2)' -and $tabs.TabPages[2].Text -eq 'Custom (2/2)') 'Window sections/counts differ from saved records'
     # A later custom exclusion must override existing detection history.
     [IO.File]::AppendAllText((Get-HdrCustomAppsPath), "`r`n!KnownOne.exe")
     Assert (-not (Get-HdrWatchedApps).ContainsKey('knownone')) 'History bypassed exclusion'
@@ -126,6 +126,29 @@ try {
     Remove-HdrLocalGame 'KNOWNONE'
     $entry=Get-HdrGameListRows | Where-Object Executable -eq 'KnownOne.exe'
     Assert ($entry.Enabled -and -not $entry.CanRemove -and $entry.Section -eq 'Installed' -and (Read-HdrDetectedApps).ContainsKey('knowntwo')) 'Removing a local override did not restore the default or damaged unrelated history'
+    $game=New-HdrGameRule 'MyGame'
+    $game.ExitDelay=3
+    Save-HdrGameRule $game
+    Assert ((Get-HdrWatchedApps).ContainsKey('mygame')) 'New game missing from watched apps'
+    $game.Executable='OTHER.exe'
+    $failed=$false
+    try { Save-HdrGameRule $game 'MyGame.exe' } catch { $failed=$true }
+    Assert ($failed -and (Get-HdrWatchedApps).ContainsKey('mygame')) 'Renaming over a legacy entry lost the original game'
+    $game.Executable='Renamed.exe'
+    $game.Enabled=$false
+    Save-HdrGameRule $game 'MyGame.exe'
+    $savedRule=(Read-HdrProfiles).Rules[0]
+    Assert ($savedRule.Id -eq $game.Id -and $savedRule.ExitDelay -eq 3 -and !$savedRule.Enabled -and !(Get-HdrWatchedApps).ContainsKey('mygame')) 'Edit lost settings or left the old name active'
+    $legacy=New-HdrGameRule 'Replacement.exe'
+    $lock=[IO.File]::Open((Get-HdrCustomAppsPath),'Open','Read','Read')
+    try {
+        $failed=$false
+        try { Save-HdrGameRule $legacy 'Other' } catch { $failed=$true }
+        Assert ($failed -and (Read-HdrProfiles).Rules.Count -eq 1 -and [IO.File]::ReadAllText((Get-HdrCustomAppsPath)) -ceq $other) 'Failed legacy rename changed the list'
+    } finally { $lock.Dispose() }
+    Save-HdrGameRule $legacy 'Other'
+    Assert ((Get-HdrWatchedApps).ContainsKey('replacement') -and !(Get-HdrWatchedApps).ContainsKey('other')) 'Renaming a legacy game left the old name active'
+    Assert ([IO.File]::ReadAllText((Get-HdrCustomAppsPath)) -ceq $other.Replace('Other.exe','')) 'Rename changed unrelated text'
     'PASS: game detection, checkboxes, rule preservation, personal entry removal, default restoration, and history failures.'
 } finally {
     if ($null -ne $panel) { $panel.Dispose() }

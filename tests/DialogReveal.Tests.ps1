@@ -8,7 +8,8 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 public sealed class RevealPaintProbe : Panel {
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window,int attribute,out int value,int size);
-    public bool Painted, FirstPaintHidden;
+    [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr window,out int key,out byte alpha,out int flags);
+    public bool Painted, FirstPaintHidden, FirstPaintTransparent;
     public static bool Hidden(Form form) {
         int value;
         if(DwmGetWindowAttribute(form.Handle,14,out value,4)<0) throw new Exception("Cannot query window cloak");
@@ -17,6 +18,8 @@ public sealed class RevealPaintProbe : Panel {
     protected override void OnPaint(PaintEventArgs e) {
         if(!Painted) {
             FirstPaintHidden=Hidden((Form)TopLevelControl);
+            int key,flags; byte alpha;
+            FirstPaintTransparent=GetLayeredWindowAttributes(TopLevelControl.Handle,out key,out alpha,out flags) && (flags&2)!=0 && alpha==0;
             // Reproduce a slow child without changing a display or saved settings.
             System.Threading.Thread.Sleep(100);
             Painted=true;
@@ -33,7 +36,7 @@ function Prepare($Form) {
     $Form.Controls.Add($probe); $probe.BringToFront()
     return $probe
 }
-foreach($name in @('GameRuleForm','PresetForm','ShortcutForm','ProfileSettingsForm','GameListsForm','SdrBrightnessForm')) {
+foreach($name in @('SettingsForm','GameRuleForm','PresetForm','ShortcutForm','ProfileSettingsForm','GameListsForm','SdrBrightnessForm')) {
     $form=if($name -eq 'SdrBrightnessForm') { [LocalHdrMenu.SdrBrightnessForm]::new('Test display','QQ==',('A'*64),2500,$false) }
         else { New-Object ('LocalHdrMenu.'+$name) }
     try {
@@ -46,7 +49,10 @@ foreach($name in @('GameRuleForm','PresetForm','ShortcutForm','ProfileSettingsFo
             Assert ([RevealPaintProbe]::Hidden($form)) "$name appeared before first paint on opening $attempt"
             [Windows.Forms.Application]::DoEvents()
             Assert ($probe.Painted -and $probe.FirstPaintHidden) "$name revealed before its slow child painted"
-            Assert ($form.Visible -and -not [RevealPaintProbe]::Hidden($form)) "$name remained hidden"
+            if($name -eq 'SettingsForm' -and $attempt -eq 1) {
+                Assert $probe.FirstPaintTransparent 'Settings must stay transparent while the first frame paints, even if the cloak is lost'
+            }
+            Assert ($form.Visible -and $form.Opacity -eq 1 -and -not [RevealPaintProbe]::Hidden($form)) "$name remained hidden"
             $form.Hide()
         }
     } finally { $form.Dispose() }
@@ -69,4 +75,4 @@ try {
     $form.Show(); [Windows.Forms.Application]::DoEvents()
     Assert $form.IsDisposed 'Closing during Shown left an invisible window'
 } finally { $form.Dispose() }
-'PASS: all six dialogs stay cloaked through slow child painting, reveal, and reopen; modal reuse and early close work.'
+'PASS: Settings and six dialogs stay hidden through slow child painting, reveal, and reopen; modal reuse and early close work.'

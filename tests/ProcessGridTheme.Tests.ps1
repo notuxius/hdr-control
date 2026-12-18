@@ -46,6 +46,10 @@ public static class GridThemeTest {
                     var header=Find<GridViewColumnHeader>(window,x=>x.Content!=null && x.Content.ToString()=="Executable");
                     Check(header!=null,"Executable header missing");
                     Check(header.Template.FindName("PART_HeaderGripper",header)!=null,"Native resizable column template was replaced");
+                    var title=Find<TextBlock>(header,x=>x.Text=="Executable");
+                    var first=(ListViewItem)list.ItemContainerGenerator.ContainerFromIndex(0);
+                    var cell=Find<TextBlock>(first,x=>x.Text.EndsWith(".exe"));
+                    Check(Math.Abs(title.TranslatePoint(new Point(),list).X-cell.TranslatePoint(new Point(),list).X)<=1,"Header and row text are misaligned");
                     header.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                     list.ScrollIntoView(list.Items[950]);
                 } else if(stage==1) {

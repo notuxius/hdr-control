@@ -74,7 +74,8 @@ namespace LocalHdrMenu {
                     DockPanel.SetDock(header,Dock.Top);layout.Children.Add(header);
                     layout.Children.Add(content);window.Content=layout;
                 }
-                window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(delegate {try {Walk(window);} catch { }}));
+                // A busy grid can display unstyled rows for several frames before going idle.
+                window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render,new Action(delegate {try {Walk(window);} catch { }}));
                 int dark=1;DwmSetWindowAttribute(new WindowInteropHelper(window).Handle,20,ref dark,4);
             } catch { /* Cosmetic failure must never prevent process selection. */ }
         }
@@ -122,7 +123,8 @@ namespace LocalHdrMenu {
             </ControlTemplate>
             <Style x:Key='Row' TargetType='ListViewItem'>
               <Setter Property='Foreground' Value='#EDF0F3'/><Setter Property='Background' Value='Transparent'/>
-              <Setter Property='MinHeight' Value='34'/><Setter Property='Padding' Value='8,5'/>
+              <!-- GridViewRowPresenter already gives every cell a six-unit margin. -->
+              <Setter Property='MinHeight' Value='34'/><Setter Property='Padding' Value='2,5'/>
               <Setter Property='HorizontalContentAlignment' Value='Stretch'/>
               <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='ListViewItem'>
                 <Border x:Name='RowBorder' Background='{TemplateBinding Background}' BorderThickness='1' BorderBrush='Transparent' CornerRadius='3' Padding='{TemplateBinding Padding}'>
@@ -146,7 +148,7 @@ namespace LocalHdrMenu {
             var input=control as TextBox;
             if(input!=null) {input.Background=Surface;input.Foreground=Text;input.CaretBrush=Text;input.BorderBrush=Edge;input.Padding=new Thickness(8,6,8,6);input.MinHeight=34;}
             var header=control as GridViewColumnHeader;
-            if(header!=null) {header.Background=Surface;header.Foreground=Muted;header.BorderBrush=Edge;header.Padding=new Thickness(8,9,8,9);header.MinHeight=36;}
+            if(header!=null) {header.Background=Surface;header.Foreground=Muted;header.BorderBrush=Edge;header.Padding=new Thickness(5,9,5,9);header.MinHeight=36;}
             // Keep Microsoft's icon-only filtering controls and column templates.
             var button=control as ButtonBase;
             if(button!=null && !(button is GridViewColumnHeader) && (button.GetType()==typeof(Button) || button.Content is string || button.GetType().Name=="PopupControlButton")) {

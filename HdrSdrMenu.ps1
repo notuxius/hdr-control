@@ -242,6 +242,7 @@ namespace LocalHdrMenu {
         public string Name { get; set; }
         public string DisplayId { get; set; }
         public string DevicePath { get; set; }
+        public bool BuiltIn { get; set; }
         public uint? SdrWhiteLevel { get; set; }
         public bool HdrSupported { get; set; }
         public bool HdrEnabled { get; set; }
@@ -289,6 +290,8 @@ namespace LocalHdrMenu {
                     if (!seen.Add(d.Key)) continue;
                     var name = new TargetName { Header=MakeHeader(2,typeof(TargetName),p.Adapter,p.Target) };
                     d.Name = GetName(ref name)==0 && !String.IsNullOrEmpty(name.FriendlyName) ? name.FriendlyName : "Display " + p.Target;
+                    // DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY: LVDS, embedded DisplayPort/UDI, internal.
+                    d.BuiltIn = name.Technology==6 || name.Technology==11 || name.Technology==13 || name.Technology==0x80000000;
                     // Include the device path so another monitor on a reused target
                     // cannot receive a command from a stale menu. Base64 is safe to
                     // pass as a quoted process argument, even with unusual names.
