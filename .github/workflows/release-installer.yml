@@ -48,3 +48,10 @@ jobs:
           $installer = "dist/HDR-Control-$version-Setup.exe"
           gh release create $env:RELEASE_TAG $installer "$installer.sha256" --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --title "HDR Control $env:RELEASE_TAG"
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed.' }
+
+  # GITHUB_TOKEN publications do not trigger release: published.
+  post-publication:
+    needs: installer
+    uses: ./.github/workflows/windows-tests.yml
+    with:
+      published_tag: ${{ inputs.release_tag || github.ref_name }}
