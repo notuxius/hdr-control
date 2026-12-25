@@ -8,6 +8,10 @@ on:
         description: Published release tag to test
         type: string
         required: true
+      current_tests:
+        description: Include newer regression tests if the application is unchanged
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       ref:
@@ -30,7 +34,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.PUBLISHED_TAG && format('refs/tags/{0}', env.PUBLISHED_TAG) || inputs.ref || github.ref }}
+          fetch-depth: ${{ inputs.current_tests && '0' || '1' }}
           persist-credentials: false
+      - name: Apply current test fixes to unchanged release code
+        if: inputs.current_tests
+        shell: bash
+        run: |
+          git diff --exit-code HEAD "$GITHUB_SHA" -- . ':!tests' ':!.github/workflows' ':!README.md'
+          git restore --source="$GITHUB_SHA" --worktree --overlay -- tests
+          git diff --stat -- tests
       - name: Prepare the runner desktop for layout and live input tests
         shell: powershell
         run: |
